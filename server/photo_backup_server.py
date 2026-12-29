@@ -1,14 +1,23 @@
 #!/usr/bin/env python3
 """Self-hosted iPhone photo/video backup server.
 
-Run with Python 3.10+ and only the standard library:
+Run with Python 3.10+:
 
     python photo_backup_server.py --archive D:\\iPhoneArchive
 
 The server stores uploaded files under <archive>/library/YYYY/MM and keeps
 metadata in <archive>/_server/photo_backup.sqlite3. It never deletes local
-archive files. The iOS client is responsible for deleting a phone copy only
-after the server acknowledges the upload.
+archive files.
+
+If <archive>/_server/minio.json exists, every file is also copied to an
+S3-compatible bucket (tested with MinIO) and /api/v1/verify requires the
+object to exist in both stores. The S3 credentials must belong to a bucket
+scoped MinIO user. Install boto3 when S3 mirroring is enabled:
+
+    pip install -r requirements.txt
+
+The iOS client is responsible for deleting a phone copy only after the server
+acknowledges and verifies the upload.
 """
 
 from __future__ import annotations
@@ -34,7 +43,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 DEFAULT_ARCHIVE = r"D:\iPhoneArchive"
 CHUNK_SIZE = 1024 * 1024
 MAX_JSON_BODY = 16 * 1024 * 1024
@@ -93,14 +102,135 @@ def local_ipv4_addresses() -> list[str]:
     return sorted(ip for ip in ips if not ip.startswith("127."))
 
 
+class S3SyncError(RuntimeError):
+    """Raised when the S3 mirror cannot confirm an upload."""
+
+
+class S3Mirror:
+    """Minimal S3-compatible mirror used as the second copy of every upload."""
+
+    def __init__(
+        self,
+        endpoint: str,
+        access_key: str,
+        secret_key: str,
+        bucket: str,
+        prefix: str = "",
+        region: str = "us-east-1",
+    ):
+        try:
+            import boto3
+            from botocore.config import Config
+            from botocore.exceptions import ClientError
+        except ImportError as exc:
+            raise RuntimeError(
+                "boto3 is required for S3 mirroring; run: pip install -r server/requirements.txt"
+            ) from exc
+
+        self._client_error = ClientError
+        self.endpoint = endpoint.rstrip("/")
+        self.bucket = bucket
+        self.prefix = prefix.strip("/")
+        self.region = region
+        self.client = boto3.client(
+            "s3",
+            endpoint_url=self.endpoint,
+            aws_access_key_id=access_key,
+            aws_secret_access_key=secret_key,
+            region_name=region,
+            config=Config(
+                signature_version="s3v4",
+                s3={"addressing_style": "path"},
+                connect_timeout=5,
+                read_timeout=120,
+                retries={"max_attempts": 3, "mode": "standard"},
+            ),
+        )
+
+    def key_for(self, relative_path: str) -> str:
+        relative = relative_path.replace("\\", "/").lstrip("/")
+        if relative.startswith("library/"):
+            relative = relative[len("library/"):]
+        return f"{self.prefix}/{relative}" if self.prefix else relative
+
+    def ensure_ready(self) -> None:
+        try:
+            self.client.head_bucket(Bucket=self.bucket)
+        except Exception as exc:
+            raise S3SyncError(f"S3 bucket check failed ({self.bucket}): {exc}") from exc
+
+    def object_matches(self, key: str, size: int) -> bool:
+        try:
+            response = self.client.head_object(Bucket=self.bucket, Key=key)
+        except self._client_error as exc:
+            status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+            code = str(exc.response.get("Error", {}).get("Code", ""))
+            if status == 404 or code in ("404", "NoSuchKey", "NotFound", "NoSuchBucket"):
+                return False
+            raise S3SyncError(f"S3 head_object failed for {key}: {exc}") from exc
+        except Exception as exc:
+            raise S3SyncError(f"S3 head_object failed for {key}: {exc}") from exc
+        return int(response.get("ContentLength", -1)) == int(size)
+
+    def mirror_file(self, local_path: Path, relative_path: str, size: int, sha256: str) -> str:
+        key = self.key_for(relative_path)
+        try:
+            if self.object_matches(key, size):
+                return key
+            self.client.upload_file(
+                str(local_path),
+                self.bucket,
+                key,
+                ExtraArgs={"Metadata": {"sha256": sha256, "source": "photobackup"}},
+            )
+            if not self.object_matches(key, size):
+                raise S3SyncError(f"S3 size check failed after upload: {key}")
+            return key
+        except S3SyncError:
+            raise
+        except Exception as exc:
+            raise S3SyncError(f"S3 upload failed for {key}: {exc}") from exc
+
+
+def load_s3_mirror(path: Path) -> S3Mirror | None:
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"could not read S3 config {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise RuntimeError(f"S3 config {path} must contain a JSON object")
+
+    endpoint = str(data.get("endpoint", "")).strip()
+    bucket = str(data.get("bucket", "")).strip()
+    access_key = str(data.get("access_key", "")).strip()
+    secret_key = str(data.get("secret_key", "")).strip()
+    prefix = str(data.get("prefix", "")).strip()
+    region = str(data.get("region", "us-east-1")).strip() or "us-east-1"
+    if not endpoint or not bucket or not access_key or not secret_key:
+        raise RuntimeError(
+            "S3 config needs endpoint, bucket, access_key and secret_key"
+        )
+    return S3Mirror(
+        endpoint=endpoint,
+        access_key=access_key,
+        secret_key=secret_key,
+        bucket=bucket,
+        prefix=prefix,
+        region=region,
+    )
+
+
 class ServerConfig:
-    def __init__(self, archive: Path, token: str):
+    def __init__(self, archive: Path, token: str, s3: S3Mirror | None = None):
         self.archive = archive.expanduser().resolve()
         self.library = self.archive / "library"
         self.state_dir = self.archive / "_server"
         self.incoming = self.state_dir / "incoming"
         self.db_path = self.state_dir / "photo_backup.sqlite3"
         self.token = token
+        self.s3 = s3
         self.write_lock = threading.Lock()
 
     def prepare(self) -> None:
@@ -133,10 +263,64 @@ class ServerConfig:
         finally:
             conn.close()
 
+        if self.s3 is not None:
+            self.s3.ensure_ready()
+            self.backfill_s3()
+
     def connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=30.0)
         conn.row_factory = sqlite3.Row
         return conn
+
+    def backfill_s3(self) -> None:
+        """Mirror local archive rows that were created before S3 was enabled."""
+        if self.s3 is None:
+            return
+        marker = self.state_dir / "s3-backfill.marker"
+        signature = "|".join(
+            (self.s3.endpoint, self.s3.bucket, self.s3.prefix, self.s3.region)
+        )
+        try:
+            if marker.read_text(encoding="utf-8").strip() == signature:
+                return
+        except OSError:
+            pass
+
+        with self.write_lock:
+            conn = self.connect()
+            try:
+                rows = conn.execute(
+                    "SELECT sha256, stored_path, size FROM uploads ORDER BY received_at"
+                ).fetchall()
+            finally:
+                conn.close()
+
+        seen: set[str] = set()
+        complete = True
+        checked = 0
+        for row in rows:
+            relative_path = str(row["stored_path"])
+            if relative_path in seen:
+                continue
+            seen.add(relative_path)
+            local = self.safe_archive_path(relative_path)
+            if local is None or not local.is_file():
+                complete = False
+                continue
+            checked += 1
+            try:
+                self.s3.mirror_file(local, relative_path, int(row["size"]), str(row["sha256"]))
+            except S3SyncError as exc:
+                complete = False
+                print(f"S3 backfill failed for {relative_path}: {exc}", file=sys.stderr)
+
+        if complete:
+            try:
+                marker.write_text(signature + "\n", encoding="utf-8")
+            except OSError:
+                pass
+        if checked:
+            print(f"S3 backfill checked {checked} local archive file(s).")
 
     def safe_archive_path(self, relative_path: str) -> Path | None:
         """Resolve a DB-stored path and refuse anything outside the archive."""
@@ -187,6 +371,7 @@ class ServerConfig:
 
                 duplicate = False
                 relative_path: str | None = None
+                local_path: Path | None = None
 
                 if existing is not None:
                     existing_abs = self.safe_archive_path(str(existing["stored_path"]))
@@ -196,6 +381,7 @@ class ServerConfig:
                         and existing_abs.stat().st_size == int(existing["size"])
                     ):
                         relative_path = str(existing["stored_path"])
+                        local_path = existing_abs
                         duplicate = True
                         unlink_quiet(temp_path)
 
@@ -206,6 +392,7 @@ class ServerConfig:
                     final_path.parent.mkdir(parents=True, exist_ok=True)
                     os.replace(temp_path, final_path)
                     relative_path = relative.as_posix()
+                    local_path = final_path
 
                 conn.execute(
                     """
@@ -239,7 +426,14 @@ class ServerConfig:
                     ),
                 )
                 conn.commit()
-                return {
+
+                s3_key: str | None = None
+                if self.s3 is not None:
+                    if local_path is None or relative_path is None:
+                        raise S3SyncError("local archive path missing after store")
+                    s3_key = self.s3.mirror_file(local_path, relative_path, size, sha256)
+
+                result = {
                     "status": "ok",
                     "sha256": sha256,
                     "duplicate": duplicate,
@@ -247,6 +441,9 @@ class ServerConfig:
                     "storedPath": relative_path,
                     "size": size,
                 }
+                if s3_key is not None:
+                    result["s3Key"] = s3_key
+                return result
             except Exception:
                 conn.rollback()
                 raise
@@ -256,6 +453,7 @@ class ServerConfig:
     def verify_keys(self, keys: list[str]) -> list[str]:
         missing: list[str] = []
         seen: set[str] = set()
+        s3_cache: dict[tuple[str, int], bool] = {}
         with self.write_lock:
             conn = self.connect()
             try:
@@ -281,6 +479,14 @@ class ServerConfig:
                         continue
                     if actual_size != int(row["size"]):
                         missing.append(key)
+                        continue
+                    if self.s3 is not None:
+                        s3_key = self.s3.key_for(str(row["stored_path"]))
+                        cache_key = (s3_key, actual_size)
+                        if cache_key not in s3_cache:
+                            s3_cache[cache_key] = self.s3.object_matches(s3_key, actual_size)
+                        if not s3_cache[cache_key]:
+                            missing.append(key)
             finally:
                 conn.close()
         return missing
@@ -426,10 +632,24 @@ class PhotoBackupHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
         path = self.path_only()
         if path == "/api/v1/health":
-            self.send_json(200, {"ok": True, "version": VERSION})
+            self.send_json(
+                200,
+                {
+                    "ok": True,
+                    "version": VERSION,
+                    "s3": self.server.config.s3 is not None,
+                },
+            )
             return
         if path == "/":
-            self.send_json(200, {"service": "photo-backup-server", "version": VERSION})
+            self.send_json(
+                200,
+                {
+                    "service": "photo-backup-server",
+                    "version": VERSION,
+                    "s3": self.server.config.s3 is not None,
+                },
+            )
             return
         self.send_json(404, {"error": "not found"})
 
@@ -497,6 +717,11 @@ class PhotoBackupHandler(BaseHTTPRequestHandler):
         sha256 = digest.hexdigest()
         try:
             result = config.store_upload(meta, temp_path, sha256, received)
+        except S3SyncError as exc:
+            unlink_quiet(temp_path)
+            self.log_error("S3 mirror failed: %s", exc)
+            self.send_json(503, {"error": "S3 mirror failed"}, close=True)
+            return
         except Exception as exc:  # keep the server alive and report the failure
             unlink_quiet(temp_path)
             self.log_error("could not store upload: %s", exc)
@@ -516,7 +741,12 @@ class PhotoBackupHandler(BaseHTTPRequestHandler):
         if len(keys) > 50000:
             self.send_json(413, {"error": "too many keys"}, close=True)
             return
-        missing = self.server.config.verify_keys(keys)
+        try:
+            missing = self.server.config.verify_keys(keys)
+        except Exception as exc:
+            self.log_error("verification failed: %s", exc)
+            self.send_json(503, {"error": "storage verification failed"}, close=True)
+            return
         self.send_json(200, {"missing": missing})
 
 
@@ -551,6 +781,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--token-file",
         help="token file path (default: <archive>/_server/token.txt)",
     )
+    parser.add_argument(
+        "--s3-config",
+        help="MinIO/S3 JSON config (default: <archive>/_server/minio.json)",
+    )
     return parser
 
 
@@ -567,8 +801,18 @@ def main(argv: list[str] | None = None) -> int:
         print("The API token is too short; use at least 16 characters.", file=sys.stderr)
         return 2
 
-    config = ServerConfig(archive, token)
-    config.prepare()
+    s3_config_path = (
+        Path(args.s3_config).expanduser()
+        if args.s3_config
+        else archive / "_server" / "minio.json"
+    )
+    try:
+        s3 = load_s3_mirror(s3_config_path)
+        config = ServerConfig(archive, token, s3=s3)
+        config.prepare()
+    except Exception as exc:
+        print(f"Server initialization failed: {exc}", file=sys.stderr)
+        return 1
 
     try:
         server = PhotoBackupServer((args.host, args.port), config)
@@ -579,6 +823,13 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Photo backup server v{VERSION}")
     print(f"Archive: {config.archive}")
     print(f"Token file: {token_file}")
+    if config.s3 is not None:
+        print(
+            f"S3 mirror: {config.s3.endpoint} bucket={config.s3.bucket} "
+            f"prefix={config.s3.prefix or '(root)'}"
+        )
+    else:
+        print("S3 mirror: disabled")
     if created:
         print(f"New API token: {token}")
     elif args.token:

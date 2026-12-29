@@ -23,9 +23,10 @@
        Cloudflare R2 / S3
 ```
 
-- PC 服务端：`server/photo_backup_server.py`（Python 3.10+，只用标准库）
+- PC 服务端：`server/photo_backup_server.py`（Python 3.10+；标准库 + boto3，MinIO 双写模式需要 `server/requirements.txt`）
 - iOS 客户端：`ios/PhotoBackup/`（SwiftUI + PhotoKit，需 macOS/Xcode 编译）
 - S3 镜像：继续用上一轮的 `scripts/configure-rclone-s3.ps1` 和 `scripts/rclone-sync.ps1`
+- MinIO 双写：服务端 v0.2.0 已直接对接你的 MinIO（本地落盘 + S3 同步 + 删除前双重校验），见 [MINIO.md](MINIO.md)
 
 这套软件和成品 App 的差异在文末“v0.1 边界与路线图”里写清楚了。先跑通“手机 → PC → 校验 → 删除”，再补后台自动上传和 S3 确认。
 
@@ -167,7 +168,7 @@ Authorization: Bearer <token>
 ### `GET /api/v1/health`
 
 ```json
-{"ok": true, "version": "0.1.0"}
+{"ok": true, "version": "0.2.0", "s3": true}
 ```
 
 ### `POST /api/v1/upload`

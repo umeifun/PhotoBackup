@@ -1,0 +1,8 @@
+{
+  "endpoint": "http://192.168.31.111:9000",
+  "region": "us-east-1",
+  "access_key": "photo-backup-svc",
+  "secret_key": "REPLACE_WITH_MINIO_SERVICE_SECRET",
+  "bucket": "iphone-backup",
+  "prefix": "photos"
+}
