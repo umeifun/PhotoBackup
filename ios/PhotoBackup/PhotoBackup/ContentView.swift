@@ -7,26 +7,17 @@ struct ContentView: View {
     var body: some View {
         NavigationView {
             Form {
-                Section(header: Text("MinIO 直传")) {
-                    TextField("http://192.168.31.111:9000", text: $engine.minioEndpoint)
-                        .textInputAutocapitalization(.never)
-                        .keyboardType(.URL)
-                    TextField("Bucket", text: $engine.minioBucket)
-                        .textInputAutocapitalization(.never)
-                    TextField("Prefix（例如 photos）", text: $engine.minioPrefix)
-                        .textInputAutocapitalization(.never)
-                    TextField("Region", text: $engine.minioRegion)
-                        .textInputAutocapitalization(.never)
-                    TextField("Access Key", text: $engine.minioAccessKey)
-                        .textInputAutocapitalization(.never)
-                    SecureField("Secret Key", text: $engine.minioSecretKey)
-                    Button("保存并测试 MinIO") {
+                Section(header: Text("MinIO 直传（已内置）")) {
+                    Text("Bucket：\(engine.minioBucket) · Prefix：\(engine.minioPrefix)")
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                    Button("测试内置 MinIO 连接") {
                         Task { await engine.saveMinioAndTest() }
                     }
                     Text(engine.minioStatusText)
                         .font(.footnote)
                         .foregroundColor(.secondary)
-                    Text("填写后照片会直接上传到 MinIO，不需要电脑开机。")
+                    Text("MinIO 地址和专用凭证已经编进 App，无需填写。照片会直接上传到 MinIO，不需要电脑开机。")
                         .font(.footnote)
                         .foregroundColor(.secondary)
                 }

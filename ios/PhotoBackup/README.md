@@ -36,18 +36,13 @@ open PhotoBackup.xcodeproj
 
 ### MinIO 直传（推荐，电脑关机也能上传）
 
-在 App 的 **MinIO 直传** 区域填：
+Release 工作流会从 GitHub Actions Secrets 读取 `MINIO_ACCESS_KEY` / `MINIO_SECRET_KEY`，在构建前写入 `MinioBuildConfig.swift`，因此安装后的 App 已内置连接信息，**界面上没有需要填写的 Key 输入框**。
 
-| 字段 | 值 |
-|---|---|
-| Endpoint | `http://192.168.31.111:9000` |
-| Bucket | `iphone-backup` |
-| Prefix | `photos` |
-| Region | `us-east-1` |
-| Access Key | `iphone-upload` |
-| Secret Key | 向管理员/配置文件获取，仅存 Keychain |
-
-点“保存并测试 MinIO”，成功后开始备份，照片/视频会直接 PUT 到 MinIO，不依赖电脑上的服务端。
+- 首次安装后，直接打开 App → 点“开始备份”即可直传 MinIO。
+- 可点“测试内置 MinIO 连接”确认配置可用。
+- 本地源码中的 `MinioBuildConfig.accessKey` / `secretKey` 保持为空；不要把真实密钥提交进仓库。
+- 当前内置目标：`http://192.168.31.111:9000` / `iphone-backup` / `photos` / `us-east-1` / `iphone-upload`。
+- 照片/视频直接 PUT 到 MinIO，不依赖电脑上的服务端。
 
 - 直传使用 App 内实现的 AWS SigV4；PUT 成功后会 HEAD 校验对象大小，再记为已上传。
 - “释放手机空间”会对直传记录调用 MinIO HEAD；旧的上传记录需要电脑服务端在线调用 `/verify` 校验，电脑不在线时会跳过那些旧项目。

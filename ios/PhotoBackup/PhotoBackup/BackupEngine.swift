@@ -76,12 +76,27 @@ final class BackupEngine: ObservableObject {
 
         serverURL = savedURL
         token = savedToken
-        minioEndpoint = UserDefaults.standard.string(forKey: "minioEndpoint") ?? "http://192.168.31.111:9000"
-        minioBucket = UserDefaults.standard.string(forKey: "minioBucket") ?? "iphone-backup"
-        minioPrefix = UserDefaults.standard.string(forKey: "minioPrefix") ?? "photos"
-        minioRegion = UserDefaults.standard.string(forKey: "minioRegion") ?? "us-east-1"
-        minioAccessKey = UserDefaults.standard.string(forKey: "minioAccessKey") ?? ""
-        minioSecretKey = Keychain.get(service: "com.yg.PhotoBackup", account: "minioSecret") ?? ""
+
+        let builtAccessKey = MinioBuildConfig.accessKey
+        let builtSecretKey = MinioBuildConfig.secretKey
+        if !builtAccessKey.isEmpty && !builtSecretKey.isEmpty {
+            // Release builds embed the scoped upload credential so the user never
+            // has to type an Access Key or Secret Key into the app.
+            minioEndpoint = MinioBuildConfig.endpoint
+            minioBucket = MinioBuildConfig.bucket
+            minioPrefix = MinioBuildConfig.prefix
+            minioRegion = MinioBuildConfig.region
+            minioAccessKey = builtAccessKey
+            minioSecretKey = builtSecretKey
+        } else {
+            minioEndpoint = UserDefaults.standard.string(forKey: "minioEndpoint") ?? MinioBuildConfig.endpoint
+            minioBucket = UserDefaults.standard.string(forKey: "minioBucket") ?? MinioBuildConfig.bucket
+            minioPrefix = UserDefaults.standard.string(forKey: "minioPrefix") ?? MinioBuildConfig.prefix
+            minioRegion = UserDefaults.standard.string(forKey: "minioRegion") ?? MinioBuildConfig.region
+            minioAccessKey = UserDefaults.standard.string(forKey: "minioAccessKey") ?? ""
+            minioSecretKey = Keychain.get(service: "com.yg.PhotoBackup", account: "minioSecret") ?? ""
+        }
+
         uploadedKeys = Set(savedKeys)
         uploadRecords = savedRecords
         uploadedFileCount = savedKeys.count

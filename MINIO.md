@@ -137,7 +137,7 @@ S3 mirror: http://192.168.31.111:9000 bucket=iphone-backup prefix=photos
 ## iOS MinIO 直传
 
 - MinIO 新建了专用用户 `iphone-upload`，策略 `iphone-upload-rw`：只能对 `iphone-backup/photos/*` 执行 Put/Get、列 bucket，不能删除对象。
-- iOS App 设置里填写 Endpoint、Bucket、Prefix、Region、Access Key、Secret Key；App 使用自实现的 AWS SigV4 直接 PUT 到 MinIO，并在 PUT 后 HEAD 校验大小。
+- iOS 发布构建通过 GitHub Actions Secrets（`MINIO_ACCESS_KEY` / `MINIO_SECRET_KEY`）在构建前把 Endpoint、Bucket、Prefix、Region 和 `iphone-upload` 凭证写入 `MinioBuildConfig.swift`，App 界面无需填写 Key。App 使用自实现的 AWS SigV4 直接 PUT 到 MinIO，并在 PUT 后 HEAD 校验大小。
 - App 本地保存 `s3UploadRecords`（uploadKey → S3 object key/size）；“释放空间”时对直传记录直接 HEAD MinIO，对旧记录才调用电脑服务端 `/verify`。电脑不在线时，旧记录对应的资源会被跳过。
 - 对象 key 与电脑服务端一致：`photos/YYYY/MM/<日期>_<sha256>_<原文件名>`，因此电脑启动时的 MinIO→本地同步可以直接识别。
 - 直传不写电脑服务端的 SQLite；电脑只负责从 MinIO 拉回本地副本，画廊也不依赖 SQLite。
