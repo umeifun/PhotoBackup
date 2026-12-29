@@ -15,6 +15,12 @@ struct S3UploadRecord: Codable {
     let size: Int64
 }
 
+struct S3ListedObject {
+    let key: String
+    let size: Int64
+    let lastModified: String
+}
+
 enum S3ClientError: LocalizedError {
     case invalidConfiguration(String)
     case invalidURL
@@ -147,10 +153,18 @@ enum S3Client {
         return Data(code)
     }
 
+    private static func canonicalQuery(_ items: [(String, String)]) -> String {
+        return items
+            .sorted { $0.0 < $1.0 }
+            .map { "\(encodeSegment($0.0))=\(encodeSegment($0.1))" }
+            .joined(separator: "&")
+    }
+
     private static func makeRequest(
         method: String,
         config: MinIOConfig,
         canonicalURI: String,
+        queryItems: [(String, String)] = [],
         payloadHash: String,
         timeout: TimeInterval,
         date: Date = Date()
@@ -177,7 +191,8 @@ enum S3Client {
             + "x-amz-content-sha256:\(payloadHash)\n"
             + "x-amz-date:\(amzDate)\n"
         let signedHeaders = "host;x-amz-content-sha256;x-amz-date"
-        let canonicalRequest = "\(method)\n\(canonicalURI)\n\n\(canonicalHeaders)\n\(signedHeaders)\n\(payloadHash)"
+        let query = canonicalQuery(queryItems)
+        let canonicalRequest = "\(method)\n\(canonicalURI)\n\(query)\n\(canonicalHeaders)\n\(signedHeaders)\n\(payloadHash)"
         let scope = "\(dateStamp)/\(region)/s3/aws4_request"
         let stringToSign = "AWS4-HMAC-SHA256\n\(amzDate)\n\(scope)\n\(sha256Hex(canonicalRequest))"
 
@@ -196,6 +211,9 @@ enum S3Client {
         components.host = endpoint.host
         components.port = endpoint.port
         components.percentEncodedPath = canonicalURI
+        if !query.isEmpty {
+            components.percentEncodedQuery = query
+        }
         guard let url = components.url else {
             throw S3ClientError.invalidURL
         }
@@ -307,6 +325,185 @@ enum S3Client {
             return http.expectedContentLength
         }
         return -1
+    }
+
+    static func listObjects(config: MinIOConfig, prefix: String) async throws -> [S3ListedObject] {
+        let bucket = config.bucket.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !bucket.isEmpty else {
+            throw S3ClientError.invalidConfiguration("请填写 bucket")
+        }
+        let basePrefix = prefix.trimmingCharacters(in: CharacterSet(charactersIn: "/")).isEmpty
+            ? ""
+            : normalizedPrefix(prefix) + "/"
+        var result: [S3ListedObject] = []
+        var token: String?
+        var pages = 0
+
+        while pages < 200 {
+            var query: [(String, String)] = [("list-type", "2")]
+            if !basePrefix.isEmpty {
+                query.append(("prefix", basePrefix))
+            }
+            if let token = token, !token.isEmpty {
+                query.append(("continuation-token", token))
+            }
+            let request = try makeRequest(
+                method: "GET",
+                config: config,
+                canonicalURI: canonicalPath(bucket: bucket),
+                queryItems: query,
+                payloadHash: emptySHA256,
+                timeout: 60
+            )
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                throw S3ClientError.invalidResponse
+            }
+            if http.statusCode == 403 {
+                throw S3ClientError.unauthorized
+            }
+            guard (200...299).contains(http.statusCode) else {
+                throw S3ClientError.httpError(http.statusCode, errorCode(from: data))
+            }
+            let delegate = S3ListParser()
+            let parser = XMLParser(data: data)
+            parser.delegate = delegate
+            guard parser.parse() else {
+                throw S3ClientError.invalidResponse
+            }
+            result.append(contentsOf: delegate.objects)
+            pages += 1
+            if !delegate.isTruncated {
+                break
+            }
+            guard let next = delegate.nextToken, !next.isEmpty else {
+                break
+            }
+            token = next
+        }
+        return result
+    }
+
+    static func presignedGetURL(
+        config: MinIOConfig,
+        key: String,
+        expiresIn: Int = 3600,
+        date: Date = Date()
+    ) throws -> URL {
+        let endpoint = try parseEndpoint(config.endpoint)
+        let bucket = config.bucket.trimmingCharacters(in: .whitespacesAndNewlines)
+        let region = config.region.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "us-east-1"
+            : config.region.trimmingCharacters(in: .whitespacesAndNewlines)
+        let accessKey = config.accessKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let secretKey = config.secretKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !bucket.isEmpty, !accessKey.isEmpty, !secretKey.isEmpty else {
+            throw S3ClientError.invalidConfiguration("请填写 bucket、Access Key 和 Secret Key")
+        }
+
+        let canonicalURI = canonicalPath(bucket: bucket, key: key)
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "yyyyMMdd'T'HHmmss'Z'"
+        let amzDate = formatter.string(from: date)
+        let dateStamp = String(amzDate.prefix(8))
+        let scope = "\(dateStamp)/\(region)/s3/aws4_request"
+
+        let query = canonicalQuery([
+            ("X-Amz-Algorithm", "AWS4-HMAC-SHA256"),
+            ("X-Amz-Credential", "\(accessKey)/\(scope)"),
+            ("X-Amz-Date", amzDate),
+            ("X-Amz-Expires", String(expiresIn)),
+            ("X-Amz-SignedHeaders", "host")
+        ])
+        let canonicalHeaders = "host:\(endpoint.hostHeader)\n"
+        let canonicalRequest = "GET\n\(canonicalURI)\n\(query)\n\(canonicalHeaders)\nhost\nUNSIGNED-PAYLOAD"
+        let stringToSign = "AWS4-HMAC-SHA256\n\(amzDate)\n\(scope)\n\(sha256Hex(canonicalRequest))"
+
+        let kDate = hmacSHA256(key: Data(("AWS4" + secretKey).utf8), message: dateStamp)
+        let kRegion = hmacSHA256(key: kDate, message: region)
+        let kService = hmacSHA256(key: kRegion, message: "s3")
+        let kSigning = hmacSHA256(key: kService, message: "aws4_request")
+        let signature = hmacSHA256(key: kSigning, message: stringToSign)
+            .map { String(format: "%02x", $0) }
+            .joined()
+
+        var components = URLComponents()
+        components.scheme = endpoint.scheme
+        components.host = endpoint.host
+        components.port = endpoint.port
+        components.percentEncodedPath = canonicalURI
+        components.percentEncodedQuery = query + "&X-Amz-Signature=" + signature
+        guard let url = components.url else {
+            throw S3ClientError.invalidURL
+        }
+        return url
+    }
+}
+
+private final class S3ListParser: NSObject, XMLParserDelegate {
+    var objects: [S3ListedObject] = []
+    var isTruncated = false
+    var nextToken: String?
+
+    private var inContents = false
+    private var currentKey: String?
+    private var currentSize: Int64 = 0
+    private var currentModified = ""
+    private var currentText = ""
+
+    func parser(
+        _ parser: XMLParser,
+        didStartElement elementName: String,
+        namespaceURI: String?,
+        qualifiedName qName: String?,
+        attributes attributeDict: [String: String] = [:]
+    ) {
+        currentText = ""
+        if elementName == "Contents" {
+            inContents = true
+            currentKey = nil
+            currentSize = 0
+            currentModified = ""
+        }
+    }
+
+    func parser(_ parser: XMLParser, foundCharacters string: String) {
+        currentText += string
+    }
+
+    func parser(
+        _ parser: XMLParser,
+        didEndElement elementName: String,
+        namespaceURI: String?,
+        qualifiedName qName: String?
+    ) {
+        let value = currentText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if inContents {
+            switch elementName {
+            case "Key":
+                currentKey = value
+            case "Size":
+                currentSize = Int64(value) ?? 0
+            case "LastModified":
+                currentModified = value
+            case "Contents":
+                if let key = currentKey {
+                    objects.append(
+                        S3ListedObject(key: key, size: currentSize, lastModified: currentModified)
+                    )
+                }
+                inContents = false
+            default:
+                break
+            }
+        } else if elementName == "IsTruncated" {
+            isTruncated = value.lowercased() == "true"
+        } else if elementName == "NextContinuationToken" {
+            nextToken = value
+        }
+        currentText = ""
     }
 }
 

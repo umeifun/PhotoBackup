@@ -101,6 +101,19 @@ jobs:
                           print("SIZE_MISMATCH", String(describing: size))
                           exit(2)
                       }
+
+                      let objects = try await S3Client.listObjects(config: config, prefix: config.prefix)
+                      guard objects.contains(where: { $0.key == key }) else {
+                          print("LIST_MISSING_KEY")
+                          exit(3)
+                      }
+
+                      let signedURL = try S3Client.presignedGetURL(config: config, key: key, expiresIn: 300)
+                      let (downloaded, response) = try await URLSession.shared.data(from: signedURL)
+                      guard let http = response as? HTTPURLResponse, http.statusCode == 200, downloaded == data else {
+                          print("PRESIGNED_FETCH_FAILED", (response as? HTTPURLResponse)?.statusCode ?? -1)
+                          exit(4)
+                      }
                       print("SIGNER_OK", key)
                   } catch {
                       print("SIGNER_FAIL", error)

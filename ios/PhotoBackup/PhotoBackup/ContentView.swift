@@ -31,6 +31,12 @@ struct ContentView: View {
                         .foregroundColor(.secondary)
                 }
 
+                Section(header: Text("图库")) {
+                    NavigationLink(destination: MinIOGalleryView()) {
+                        Text("在手机上浏览 MinIO 照片/视频")
+                    }
+                }
+
                 Section(header: Text("电脑服务端（可选：旧记录校验 / 备用）")) {
                     TextField("http://192.168.31.245:8787", text: $engine.serverURL)
                         .textInputAutocapitalization(.never)

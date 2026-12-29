@@ -118,6 +118,11 @@ final class BackupEngine: ObservableObject {
         )
     }
 
+    func galleryMinioConfig() -> MinIOConfig? {
+        guard isMinioConfigured else { return nil }
+        return directConfig()
+    }
+
     func saveSettings() {
         var normalized = trimmed(serverURL)
         while normalized.hasSuffix("/") {
