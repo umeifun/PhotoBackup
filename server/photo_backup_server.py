@@ -265,12 +265,67 @@ class ServerConfig:
 
         if self.s3 is not None:
             self.s3.ensure_ready()
+            self.pull_from_s3()
             self.backfill_s3()
 
     def connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=30.0)
         conn.row_factory = sqlite3.Row
         return conn
+
+    def pull_from_s3(self) -> None:
+        """Restore objects that exist in MinIO but are missing or different locally."""
+        if self.s3 is None:
+            return
+
+        prefix = f"{self.s3.prefix}/" if self.s3.prefix else ""
+        checked = 0
+        downloaded = 0
+        failed = 0
+        try:
+            paginator = self.s3.client.get_paginator("list_objects_v2")
+            pages = paginator.paginate(Bucket=self.s3.bucket, Prefix=prefix)
+            for page in pages:
+                for obj in page.get("Contents", []):
+                    key = str(obj.get("Key", ""))
+                    size = int(obj.get("Size", 0))
+                    if not key or key.endswith("/") or (prefix and not key.startswith(prefix)):
+                        continue
+                    relative = key[len(prefix):] if prefix else key
+                    if not relative:
+                        continue
+                    local = self.safe_archive_path("library/" + relative)
+                    if local is None:
+                        print(f"S3 pull skipped unsafe object key: {key}", file=sys.stderr)
+                        failed += 1
+                        continue
+                    checked += 1
+                    try:
+                        if local.is_file() and local.stat().st_size == size:
+                            continue
+                    except OSError:
+                        pass
+                    local.parent.mkdir(parents=True, exist_ok=True)
+                    temp_path = self.incoming / f"s3pull-{uuid.uuid4().hex}.part"
+                    try:
+                        self.s3.client.download_file(self.s3.bucket, key, str(temp_path))
+                        if temp_path.stat().st_size != size:
+                            raise S3SyncError(f"size mismatch after download: {key}")
+                        os.replace(temp_path, local)
+                        downloaded += 1
+                    except Exception as exc:
+                        unlink_quiet(temp_path)
+                        failed += 1
+                        print(f"S3 pull failed for {key}: {exc}", file=sys.stderr)
+        except S3SyncError:
+            raise
+        except Exception as exc:
+            raise S3SyncError(f"S3 pull failed while listing {prefix}: {exc}") from exc
+
+        if checked:
+            print(
+                f"S3 pull checked {checked} object(s), restored {downloaded}, failed {failed}."
+            )
 
     def backfill_s3(self) -> None:
         """Mirror local archive rows that were created before S3 was enabled."""

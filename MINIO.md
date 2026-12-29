@@ -88,13 +88,41 @@ s3       : True
 
 `version` 从 `0.1.0` 升到了 `0.2.0`，App 的“保存并测试连接”会显示新版本；不需要重装 iOS App。
 
-## 持久化与重启
+## 开机自动启动与双向收敛
 
-- 服务端重启后会自动检查 bucket 是否可达；不可达会直接启动失败并打印原因。
-- 首次启用 S3 时会扫描已有 SQLite 记录，把本地文件回填到 MinIO。完成后写入 `_server\s3-backfill.marker`，以后重启不会重复全量扫描。
-- 如果回填时有文件失败，marker 不会写入，下次启动会继续尝试回填。
-- 如果 MinIO 在上传时临时不可用，上传返回 503；App 显示失败并可以重试。已落地的本地文件会保留，重试时复用本地文件再补传 MinIO，不会重复下载大文件。
-- 如果 MinIO 在 `verify` 时不可用，接口返回 503，App 不会删除手机上的资源。
+已配置 Windows 登录启动快捷方式：
+
+```text
+C:\Users\sanyu\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\PhotoBackupServer.lnk
+```
+
+它调用 `server\start-server-background.ps1`，在用户登录后自动启动服务端；如果 8787 端口已经在监听则直接退出，不会启动重复进程。需要重装/重建快捷方式时运行：
+
+```powershell
+.\scripts\install-startup.ps1
+```
+
+服务端每次启动（包括开机自启）按下面顺序工作：
+
+1. 检查 MinIO bucket 是否可达；不可达则启动失败并把原因写进 `logs\server.err.log`。
+2. **从 MinIO 补齐本地**：分页列出 bucket 的 `photos/` 对象，对比 `D:\iPhoneArchive\library\` 中对应路径：
+   - 本地缺失：下载到临时文件，校验大小后原子替换到本地；
+   - 本地大小不一致（损坏/半截）：用 MinIO 对象覆盖修复；
+   - 本地已有一致文件：跳过，不重复下载。
+3. **把本地旧数据补传 MinIO**：首次启用 S3 时会回填历史本地文件，完成后写入 `_server\s3-backfill.marker`；以后新上传实时双写，marker 存在时跳过全量回填。
+4. 开始监听 `0.0.0.0:8787`。
+
+启动日志示例：
+
+```text
+S3 pull checked 1694 object(s), restored 0, failed 0.
+Photo backup server v0.2.0
+S3 mirror: http://192.168.31.111:9000 bucket=iphone-backup prefix=photos
+```
+
+如果 MinIO 在上传时临时不可用，上传返回 503；App 显示失败并可以重试。已落地的本地文件会保留，重试时复用本地文件再补传 MinIO。如果 MinIO 在 `verify` 时不可用，接口返回 503，App 不会删除手机上的资源。
+
+> 关键限制：电脑关机期间，手机仍然连接电脑上的 `8787` 服务端，所以新照片到不了 MinIO；开机后从 MinIO 同步自然也拉不到这些照片。开机自动下载解决的是“MinIO 里有、电脑本地缺失/损坏”的恢复与收敛。要让电脑关机时也持续备份，需要把 `photo_backup_server.py` 放到常开的 MinIO 主机上运行（App 服务器地址改成那台主机），或改 App 直传 MinIO；仅靠 MinIO 的 S3 账号无法远程部署服务端。
 
 ## 安全说明
 
@@ -112,3 +140,5 @@ s3       : True
 - 真实 MinIO 集成测试通过：上传 1MB 文件 → 本地与 MinIO 同时存在 → `/verify` 返回空 missing → 删除 MinIO 对象后 `/verify` 返回缺失 → 重传同一内容时复用本地文件并重新补齐 MinIO。
 - 现有归档回填校验：SQLite 中全部唯一本地路径在 MinIO 均存在，缺失数为 0。
 - MinIO 服务用户无法删除对象（AccessDenied），符合只增备份策略。
+- 反向同步测试通过：向 MinIO 写入对象 → 空本地 archive 启动后自动恢复到 `library\...`；本地文件人为损坏后再次启动会用 MinIO 版本覆盖修复。
+- 开机自启快捷方式与后台启动脚本已安装并验证（端口占用时不会重复启动）。
