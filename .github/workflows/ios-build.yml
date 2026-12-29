@@ -39,20 +39,12 @@ jobs:
           echo "$HOME/.local/xcodegen/bin" >> "$GITHUB_PATH"
           "$HOME/.local/xcodegen/bin/xcodegen" --version
 
-      - name: Inject MinIO credentials into build
+      - name: Inject local server connection into build
         env:
-          MINIO_ENDPOINT: "http://192.168.31.111:9000"
-          MINIO_BUCKET: "iphone-backup"
-          MINIO_PREFIX: "photos"
-          MINIO_REGION: "us-east-1"
           PHOTO_SERVER_URL: ${{ secrets.PHOTO_SERVER_URL }}
           PHOTO_SERVER_TOKEN: ${{ secrets.PHOTO_SERVER_TOKEN }}
-          MINIO_ACCESS_KEY: ${{ secrets.MINIO_ACCESS_KEY }}
-          MINIO_SECRET_KEY: ${{ secrets.MINIO_SECRET_KEY }}
         run: |
           set -euo pipefail
-          test -n "$MINIO_ACCESS_KEY"
-          test -n "$MINIO_SECRET_KEY"
           test -n "$PHOTO_SERVER_URL"
           test -n "$PHOTO_SERVER_TOKEN"
           python3 - <<'PY'
@@ -64,18 +56,12 @@ jobs:
 
           target = pathlib.Path("ios/PhotoBackup/PhotoBackup/MinioBuildConfig.swift")
           content = f'''enum MinioBuildConfig {{
-              static let endpoint = "{swift_string(os.environ["MINIO_ENDPOINT"])}"
-              static let bucket = "{swift_string(os.environ["MINIO_BUCKET"])}"
-              static let prefix = "{swift_string(os.environ["MINIO_PREFIX"])}"
-              static let region = "{swift_string(os.environ["MINIO_REGION"])}"
               static let serverURL = "{swift_string(os.environ["PHOTO_SERVER_URL"])}"
-              static let accessKey = "{swift_string(os.environ["MINIO_ACCESS_KEY"])}"
-              static let secretKey = "{swift_string(os.environ["MINIO_SECRET_KEY"])}"
               static let serverToken = "{swift_string(os.environ["PHOTO_SERVER_TOKEN"])}"
           }}
           '''
           target.write_text(content, encoding="utf-8")
-          print("MinioBuildConfig.swift injected from repository secrets")
+          print("MinioBuildConfig.swift injected with local server settings")
           PY
 
       - name: Generate Xcode project

@@ -1,5 +1,7 @@
 # MinIO 照片浏览器（PC 本地 Web 软件）
 
+> **当前状态（2026-12-29）：MinIO 已停用。** 备份已切回纯本地 `D:\iPhoneArchive`，iOS App 内的 MinIO 图库已移除；此 Web 画廊依赖 MinIO，停用期间不可用，保留为将来恢复 MinIO 时的工具。
+
 > 手机上也可以看：新版 iOS App 内新增了 **图库 → 在手机上浏览 MinIO 照片/视频**，直接读取 MinIO，不依赖电脑开机。这一页的 Web 画廊用于电脑端浏览、批量同步到本地和 ZIP 打包下载。
 
 这是一个运行在 Windows 上的本地网页软件，用来浏览 `iphone-backup` bucket 里的照片和视频，并把选中的内容同步到电脑或打包下载。

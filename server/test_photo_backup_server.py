@@ -137,6 +137,10 @@ class PhotoBackupServerTests(unittest.TestCase):
         status, _ = self.request("POST", "/api/v1/upload", b"data", headers)
         self.assertEqual(status, 400)
 
+    def test_s3_mirror_is_opt_in(self) -> None:
+        args = backup_server.build_parser().parse_args([])
+        self.assertIsNone(args.s3_config)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

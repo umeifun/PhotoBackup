@@ -9,10 +9,11 @@ The server stores uploaded files under <archive>/library/YYYY/MM and keeps
 metadata in <archive>/_server/photo_backup.sqlite3. It never deletes local
 archive files.
 
-If <archive>/_server/minio.json exists, every file is also copied to an
-S3-compatible bucket (tested with MinIO) and /api/v1/verify requires the
-object to exist in both stores. The S3 credentials must belong to a bucket
-scoped MinIO user. Install boto3 when S3 mirroring is enabled:
+The default mode stores everything locally under <archive>/library. S3
+mirroring is opt-in: pass --s3-config <path> to copy every file to an
+S3-compatible bucket (tested with MinIO) and make /api/v1/verify require the
+object in both stores. The S3 credentials must belong to a bucket scoped MinIO
+user. Install boto3 when S3 mirroring is enabled:
 
     pip install -r requirements.txt
 
@@ -838,7 +839,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--s3-config",
-        help="MinIO/S3 JSON config (default: <archive>/_server/minio.json)",
+        help="optional MinIO/S3 JSON config; S3 mirroring stays disabled unless supplied",
     )
     return parser
 
@@ -856,13 +857,9 @@ def main(argv: list[str] | None = None) -> int:
         print("The API token is too short; use at least 16 characters.", file=sys.stderr)
         return 2
 
-    s3_config_path = (
-        Path(args.s3_config).expanduser()
-        if args.s3_config
-        else archive / "_server" / "minio.json"
-    )
+    s3_config_path = Path(args.s3_config).expanduser() if args.s3_config else None
     try:
-        s3 = load_s3_mirror(s3_config_path)
+        s3 = load_s3_mirror(s3_config_path) if s3_config_path is not None else None
         config = ServerConfig(archive, token, s3=s3)
         config.prepare()
     except Exception as exc:
@@ -884,7 +881,7 @@ def main(argv: list[str] | None = None) -> int:
             f"prefix={config.s3.prefix or '(root)'}"
         )
     else:
-        print("S3 mirror: disabled")
+        print("S3 mirror: disabled (local-only archive)")
     if created:
         print(f"New API token: {token}")
     elif args.token:
