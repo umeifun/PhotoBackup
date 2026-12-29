@@ -8,10 +8,14 @@
     selected: new Set(),
     busy: false,
     searchTimer: null,
+    renderLimit: 200,
+    refreshing: false,
+    pollTimer: null,
   };
 
   const grid = $("grid");
   const empty = $("empty");
+  const loadMoreBtn = $("loadMoreBtn");
   const modal = $("modal");
   const modalMedia = $("modalMedia");
   const modalTitle = $("modalTitle");
@@ -45,7 +49,8 @@
   function subtitleText() {
     const photos = state.items.filter((item) => item.kind === "image").length;
     const videos = state.items.filter((item) => item.kind === "video").length;
-    return `共 ${state.items.length} 项 · 照片 ${photos} · 视频 ${videos}`;
+    const suffix = state.refreshing ? " · 后台刷新索引中…" : "";
+    return `共 ${state.items.length} 项 · 照片 ${photos} · 视频 ${videos}${suffix}`;
   }
 
   function updateSelectionUI() {
@@ -84,12 +89,20 @@
 
   function render() {
     $("subtitle").textContent = subtitleText();
+    const visible = state.filtered.slice(0, state.renderLimit);
     empty.classList.toggle("hidden", state.filtered.length > 0);
-    grid.innerHTML = state.filtered.map(cardHtml).join("");
+    grid.innerHTML = visible.map(cardHtml).join("");
+    if (state.filtered.length > state.renderLimit) {
+      loadMoreBtn.textContent = `加载更多（已显示 ${visible.length} / ${state.filtered.length}）`;
+      loadMoreBtn.classList.remove("hidden");
+    } else {
+      loadMoreBtn.classList.add("hidden");
+    }
     updateSelectionUI();
   }
 
-  function applyFilter() {
+  function applyFilter(resetLimit = true) {
+    if (resetLimit) state.renderLimit = 200;
     const query = $("search").value.trim().toLowerCase();
     const kind = $("kindFilter").value;
     state.filtered = state.items.filter((item) => {
@@ -102,26 +115,49 @@
     render();
   }
 
-  async function loadItems(clearSelection) {
-    state.busy = true;
-    updateSelectionUI();
+  function scheduleRefreshPoll() {
+    if (state.pollTimer) {
+      clearTimeout(state.pollTimer);
+      state.pollTimer = null;
+    }
+    if (!state.refreshing) return;
+    state.pollTimer = setTimeout(() => {
+      loadItems({ clearSelection: false, forceRefresh: false, silent: true });
+    }, 8000);
+  }
+
+  async function loadItems(options = {}) {
+    const { clearSelection = false, forceRefresh = false, silent = false } = options;
+    if (!silent) {
+      state.busy = true;
+      updateSelectionUI();
+    }
     try {
-      const response = await fetch("/api/items", { cache: "no-store" });
+      const url = forceRefresh ? "/api/items?refresh=1" : "/api/items";
+      const response = await fetch(url, { cache: "no-store" });
       const payload = await response.json();
       if (!response.ok) throw new Error(payload.error || "读取 MinIO 对象失败");
       state.items = payload.items || [];
+      state.refreshing = Boolean(payload.refreshing);
       if (clearSelection) state.selected.clear();
       else {
         const valid = new Set(state.items.map((item) => item.key));
         state.selected = new Set([...state.selected].filter((key) => valid.has(key)));
       }
-      applyFilter();
+      applyFilter(false);
+      scheduleRefreshPoll();
     } catch (error) {
-      showToast(error.message || "读取失败", "error", 6000);
-      $("subtitle").textContent = "读取失败";
+      if (silent) {
+        console.warn(error);
+      } else {
+        showToast(error.message || "读取失败", "error", 6000);
+        $("subtitle").textContent = "读取失败";
+      }
     } finally {
-      state.busy = false;
-      updateSelectionUI();
+      if (!silent) {
+        state.busy = false;
+        updateSelectionUI();
+      }
     }
   }
 
@@ -249,10 +285,14 @@
     if (state.searchTimer) clearTimeout(state.searchTimer);
     state.searchTimer = setTimeout(applyFilter, 120);
   });
-  $("kindFilter").addEventListener("change", applyFilter);
-  $("refreshBtn").addEventListener("click", () => loadItems(false));
+  $("kindFilter").addEventListener("change", () => applyFilter(true));
+  $("refreshBtn").addEventListener("click", () => loadItems({ forceRefresh: true }));
   $("syncBtn").addEventListener("click", syncSelected);
   $("downloadBtn").addEventListener("click", downloadSelected);
+  loadMoreBtn.addEventListener("click", () => {
+    state.renderLimit += 200;
+    render();
+  });
 
   modal.addEventListener("click", (event) => {
     if (event.target.closest("[data-close]")) closeModal();
@@ -262,5 +302,5 @@
   });
 
   loadConfig();
-  loadItems(true);
+  loadItems({ clearSelection: true });
 })();

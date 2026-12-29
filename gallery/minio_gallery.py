@@ -29,7 +29,7 @@ import zipfile
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import parse_qs, urlsplit
 
 import boto3
@@ -111,7 +111,32 @@ class GalleryConfig:
                 retries={"max_attempts": 3, "mode": "standard"},
             ),
         )
+        self.list_client = boto3.client(
+            "s3",
+            endpoint_url=self.endpoint,
+            aws_access_key_id=self.access_key,
+            aws_secret_access_key=self.secret_key,
+            region_name=self.region,
+            config=Config(
+                signature_version="s3v4",
+                s3={"addressing_style": "path"},
+                connect_timeout=5,
+                read_timeout=240,
+                retries={"max_attempts": 1, "mode": "standard"},
+            ),
+        )
         self.ffmpeg = imageio_ffmpeg.get_ffmpeg_exe() if imageio_ffmpeg else None
+
+        self.items_cache_path = self.cache_dir / "items.json"
+        self.media_semaphore = threading.BoundedSemaphore(4)
+        self._items_lock = threading.RLock()
+        self._items_loaded = False
+        self._items_memory: list[dict[str, Any]] = []
+        self._items_complete = False
+        self._items_source = "none"
+        self._items_updated = 0.0
+        self._items_refreshing = False
+        self._items_refresh_error = ""
 
     @property
     def s3_prefix(self) -> str:
@@ -144,6 +169,15 @@ class GalleryConfig:
             return None
         return target
 
+    def _local_source(self, key: str) -> Path | None:
+        relative = self.key_to_relative(key)
+        if relative is None:
+            return None
+        target = self.local_target(relative)
+        if target is not None and target.is_file():
+            return target
+        return None
+
     def cache_file(self, directory: Path, key: str, suffix: str) -> Path:
         name = hashlib.sha1(key.encode("utf-8")).hexdigest() + suffix
         return directory / name
@@ -166,39 +200,249 @@ class GalleryConfig:
 
     # ------------------------------ object listing ------------------------------
 
+    @staticmethod
+    def _date_label(relative: str, last_modified: Any = None) -> str:
+        match = re.match(r"^(\d{4})/(\d{2})/", relative)
+        if match:
+            return f"{match.group(1)}-{match.group(2)}"
+        if isinstance(last_modified, datetime):
+            return last_modified.strftime("%Y-%m")
+        if isinstance(last_modified, str) and len(last_modified) >= 7:
+            return last_modified[:7]
+        return ""
+
+    def _item_from_object(self, obj: dict[str, Any]) -> dict[str, Any] | None:
+        key = str(obj.get("Key", ""))
+        if key.endswith("/"):
+            return None
+        relative = self.key_to_relative(key)
+        if relative is None:
+            return None
+        kind = self.media_kind(relative)
+        if kind is None:
+            return None
+        last_modified = obj.get("LastModified")
+        return {
+            "key": key,
+            "relative": relative,
+            "name": relative.rsplit("/", 1)[-1],
+            "kind": kind,
+            "size": int(obj.get("Size", 0)),
+            "date": self._date_label(relative, last_modified),
+            "lastModified": last_modified.isoformat() if isinstance(last_modified, datetime) else str(last_modified or ""),
+        }
+
     def list_items(self) -> list[dict[str, Any]]:
+        """List the bucket directly. Slow on large/HDD-backed buckets; prefer cache."""
         items: list[dict[str, Any]] = []
-        paginator = self.client.get_paginator("list_objects_v2")
+        paginator = self.list_client.get_paginator("list_objects_v2")
         for page in paginator.paginate(Bucket=self.bucket, Prefix=self.s3_prefix):
             for obj in page.get("Contents", []):
-                key = str(obj.get("Key", ""))
-                if key.endswith("/"):
-                    continue
-                relative = self.key_to_relative(key)
-                if relative is None:
-                    continue
-                kind = self.media_kind(relative)
-                if kind is None:
-                    continue
-                last_modified = obj.get("LastModified")
-                date_match = re.match(r"^(\d{4})/(\d{2})/", relative)
-                if date_match:
-                    date_label = f"{date_match.group(1)}-{date_match.group(2)}"
-                elif last_modified is not None:
-                    date_label = last_modified.strftime("%Y-%m")
-                else:
-                    date_label = ""
-                items.append(
-                    {
-                        "key": key,
-                        "relative": relative,
-                        "name": relative.rsplit("/", 1)[-1],
-                        "kind": kind,
-                        "size": int(obj.get("Size", 0)),
-                        "date": date_label,
-                        "lastModified": last_modified.isoformat() if last_modified else "",
-                    }
-                )
+                item = self._item_from_object(obj)
+                if item is not None:
+                    items.append(item)
+        items.sort(key=lambda item: item["key"], reverse=True)
+        return items
+
+    def list_local_items(self) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = []
+        for path in self.local_dir.rglob("*"):
+            if not path.is_file():
+                continue
+            try:
+                relative = path.relative_to(self.local_dir).as_posix()
+            except ValueError:
+                continue
+            kind = self.media_kind(relative)
+            if kind is None:
+                continue
+            key = f"{self.prefix}/{relative}" if self.prefix else relative
+            try:
+                stat = path.stat()
+            except OSError:
+                continue
+            modified = datetime.fromtimestamp(stat.st_mtime).astimezone()
+            items.append(
+                {
+                    "key": key,
+                    "relative": relative,
+                    "name": path.name,
+                    "kind": kind,
+                    "size": int(stat.st_size),
+                    "date": self._date_label(relative, modified),
+                    "lastModified": modified.isoformat(timespec="seconds"),
+                }
+            )
+        items.sort(key=lambda item: item["key"], reverse=True)
+        return items
+
+    def _load_items_cache_locked(self) -> None:
+        if self._items_loaded:
+            return
+        self._items_loaded = True
+        if not self.items_cache_path.is_file():
+            return
+        try:
+            payload = json.loads(self.items_cache_path.read_text(encoding="utf-8"))
+            if isinstance(payload, dict):
+                items = payload.get("items", [])
+                if isinstance(items, list):
+                    self._items_memory = [
+                        item for item in items if isinstance(item, dict) and item.get("key")
+                    ]
+                self._items_complete = bool(payload.get("complete", False))
+                self._items_source = str(payload.get("source", "cache"))
+                self._items_updated = float(payload.get("updatedAtTs", 0.0) or 0.0)
+        except Exception:
+            self._items_memory = []
+            self._items_complete = False
+
+    def _save_items_cache_locked(
+        self,
+        items: list[dict[str, Any]],
+        complete: bool,
+        source: str,
+    ) -> None:
+        self._items_memory = items
+        self._items_complete = complete
+        self._items_source = source
+        self._items_updated = time.time()
+        directory = self.items_cache_path.parent
+        directory.mkdir(parents=True, exist_ok=True)
+        temp_path = self.items_cache_path.with_name(
+            self.items_cache_path.name + f".{uuid.uuid4().hex}.tmp"
+        )
+        payload = {
+            "items": items,
+            "complete": complete,
+            "source": source,
+            "updatedAt": iso_now(),
+            "updatedAtTs": self._items_updated,
+        }
+        try:
+            temp_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            os.replace(temp_path, self.items_cache_path)
+        finally:
+            unlink_quiet(temp_path)
+
+    @staticmethod
+    def _merge_item_maps(*groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        merged: dict[str, dict[str, Any]] = {}
+        for group in groups:
+            for item in group:
+                key = item.get("key")
+                if isinstance(key, str) and key:
+                    merged[key] = item
+        return sorted(merged.values(), key=lambda item: item["key"], reverse=True)
+
+    def _snapshot_state_locked(self) -> dict[str, Any]:
+        updated = (
+            datetime.fromtimestamp(self._items_updated).astimezone().isoformat(timespec="seconds")
+            if self._items_updated
+            else ""
+        )
+        return {
+            "complete": self._items_complete,
+            "source": self._items_source,
+            "refreshing": self._items_refreshing,
+            "error": self._items_refresh_error,
+            "updatedAt": updated,
+        }
+
+    def get_items_snapshot(self, refresh: bool = False) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        with self._items_lock:
+            self._load_items_cache_locked()
+            items = self._items_memory
+            if not items:
+                local_items = self.list_local_items()
+                if local_items:
+                    self._save_items_cache_locked(local_items, complete=False, source="local")
+                    items = self._items_memory
+            should_refresh = (
+                refresh
+                or not self._items_complete
+                or (self._items_updated > 0 and time.time() - self._items_updated > 600)
+            )
+            if should_refresh and not self._items_refreshing:
+                self._items_refreshing = True
+                self._items_refresh_error = ""
+                threading.Thread(target=self._refresh_items_worker, daemon=True).start()
+            return list(items), self._snapshot_state_locked()
+
+    def _refresh_items_worker(self) -> None:
+        error = ""
+        local_items: list[dict[str, Any]] = []
+        try:
+            local_items = self.list_local_items()
+            progress_state = {"last_write": 0.0}
+
+            def on_page(partial: list[dict[str, Any]]) -> None:
+                now = time.time()
+                if now - progress_state["last_write"] < 15:
+                    return
+                progress_state["last_write"] = now
+                merged = self._merge_item_maps(local_items, partial)
+                with self._items_lock:
+                    self._save_items_cache_locked(merged, complete=False, source="local+minio")
+
+            items = self._crawl_items(on_page)
+            with self._items_lock:
+                self._save_items_cache_locked(items, complete=True, source="minio")
+                self._items_refresh_error = ""
+        except Exception as exc:
+            error = str(exc)
+            with self._items_lock:
+                if local_items and not self._items_memory:
+                    self._save_items_cache_locked(local_items, complete=False, source="local")
+                self._items_refresh_error = error
+        finally:
+            with self._items_lock:
+                self._items_refreshing = False
+                if error:
+                    self._items_refresh_error = error
+                    self._items_updated = time.time()
+
+    def _crawl_items(
+        self,
+        on_page: Callable[[list[dict[str, Any]]], None] | None = None,
+    ) -> list[dict[str, Any]]:
+        token: str | None = None
+        items: list[dict[str, Any]] = []
+        pages = 0
+        while True:
+            kwargs: dict[str, Any] = {
+                "Bucket": self.bucket,
+                "Prefix": self.s3_prefix,
+                "MaxKeys": 1000,
+            }
+            if token:
+                kwargs["ContinuationToken"] = token
+            response = None
+            last_error: Exception | None = None
+            for attempt in range(3):
+                try:
+                    response = self.list_client.list_objects_v2(**kwargs)
+                    break
+                except Exception as exc:
+                    last_error = exc
+                    time.sleep(2 + attempt * 3)
+            if response is None:
+                raise RuntimeError(f"MinIO list failed after retries: {last_error}")
+            for obj in response.get("Contents", []):
+                item = self._item_from_object(obj)
+                if item is not None:
+                    items.append(item)
+            pages += 1
+            if on_page is not None:
+                on_page(items)
+            if not response.get("IsTruncated"):
+                break
+            next_token = response.get("NextContinuationToken")
+            if not next_token:
+                break
+            token = str(next_token)
+            if pages >= 200:
+                break
         items.sort(key=lambda item: item["key"], reverse=True)
         return items
 
@@ -207,8 +451,12 @@ class GalleryConfig:
     def ensure_image(self, key: str, target: Path, max_side: int, quality: int = 86) -> None:
         if target.is_file():
             return
-        response = self.client.get_object(Bucket=self.bucket, Key=key)
-        payload = response["Body"].read()
+        local_source = self._local_source(key)
+        if local_source is not None:
+            payload = local_source.read_bytes()
+        else:
+            response = self.client.get_object(Bucket=self.bucket, Key=key)
+            payload = response["Body"].read()
         target.parent.mkdir(parents=True, exist_ok=True)
         temp_path = target.with_name(target.name + f".{uuid.uuid4().hex}.tmp")
         try:
@@ -249,12 +497,13 @@ class GalleryConfig:
             raise RuntimeError("未找到 ffmpeg（imageio-ffmpeg 未安装）")
         target.parent.mkdir(parents=True, exist_ok=True)
 
-        url = self.presigned_url(key, expires=1800)
+        local_source = self._local_source(key)
+        source = str(local_source) if local_source is not None else self.presigned_url(key, expires=1800)
         for seek in ("1", "0"):
             completed = self._run_ffmpeg(
                 [
                     "-ss", seek,
-                    "-i", url,
+                    "-i", source,
                     "-frames:v", "1",
                     "-vf", "scale=480:-2:force_original_aspect_ratio=decrease",
                     "-q:v", "4",
@@ -272,6 +521,9 @@ class GalleryConfig:
                 finally:
                     unlink_quiet(temp_path)
                 return
+
+        if local_source is not None:
+            raise RuntimeError("ffmpeg could not extract a video thumbnail from the local file")
 
         # Fallback: some builds cannot read HTTP URLs. Download then extract a frame.
         temp_video = self.cache_dir / f"video-src-{uuid.uuid4().hex}.bin"
@@ -310,11 +562,12 @@ class GalleryConfig:
             raise RuntimeError("未找到 ffmpeg（imageio-ffmpeg 未安装）")
         target.parent.mkdir(parents=True, exist_ok=True)
         temp_path = target.with_name(target.name + f".{uuid.uuid4().hex}.tmp")
-        url = self.presigned_url(key, expires=7200)
+        local_source = self._local_source(key)
+        source = str(local_source) if local_source is not None else self.presigned_url(key, expires=7200)
         completed = self._run_ffmpeg(
             [
                 "-y",
-                "-i", url,
+                "-i", source,
                 "-c:v", "libx264",
                 "-preset", "veryfast",
                 "-crf", "26",
@@ -510,8 +763,16 @@ class GalleryHandler(BaseHTTPRequestHandler):
                 content_type = "application/javascript; charset=utf-8" if path.endswith(".js") else "text/css; charset=utf-8"
                 self.send_static(path.lstrip("/"), content_type)
             elif path == "/api/items":
-                items = self.server.config.list_items()
-                self.send_json(200, {"items": items, "total": len(items), "generatedAt": iso_now()})
+                query = parse_qs(urlsplit(self.path).query)
+                refresh = (query.get("refresh") or ["0"])[0].lower() in ("1", "true", "yes")
+                items, index_state = self.server.config.get_items_snapshot(refresh=refresh)
+                payload = {
+                    "items": items,
+                    "total": len(items),
+                    "generatedAt": iso_now(),
+                }
+                payload.update(index_state)
+                self.send_json(200, payload)
             elif path == "/api/health":
                 self.send_json(
                     200,
@@ -581,15 +842,18 @@ class GalleryHandler(BaseHTTPRequestHandler):
         if key is None:
             return
         config = self.server.config
+        if kind not in ("image", "video"):
+            self.send_json(415, {"error": "unsupported media type"})
+            return
         target = config.cache_file(config.thumbs_dir, key, ".jpg")
         try:
-            if kind == "image":
-                config.ensure_image(key, target, max_side=480)
-            elif kind == "video":
-                config.ensure_video_thumb(key, target)
-            else:
-                self.send_json(415, {"error": "unsupported media type"})
-                return
+            if not target.is_file():
+                with config.media_semaphore:
+                    if not target.is_file():
+                        if kind == "image":
+                            config.ensure_image(key, target, max_side=480)
+                        else:
+                            config.ensure_video_thumb(key, target)
         except Exception:
             self.send_json(404, {"error": "thumbnail unavailable"})
             return
@@ -605,7 +869,10 @@ class GalleryHandler(BaseHTTPRequestHandler):
         config = self.server.config
         target = config.cache_file(config.previews_dir, key, ".jpg")
         try:
-            config.ensure_image(key, target, max_side=1600, quality=88)
+            if not target.is_file():
+                with config.media_semaphore:
+                    if not target.is_file():
+                        config.ensure_image(key, target, max_side=1600, quality=88)
         except Exception:
             self.send_json(404, {"error": "preview unavailable"})
             return
@@ -621,7 +888,10 @@ class GalleryHandler(BaseHTTPRequestHandler):
         config = self.server.config
         target = config.cache_file(config.videos_dir, key, ".mp4")
         try:
-            config.ensure_video_preview(key, target)
+            if not target.is_file():
+                with config.media_semaphore:
+                    if not target.is_file():
+                        config.ensure_video_preview(key, target)
         except Exception:
             # Fallback: let the browser try the original object.
             self.send_response(302)
@@ -722,6 +992,14 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Bucket: {config.bucket}  prefix: {config.prefix or '(root)'}")
     print(f"Local sync folder: {config.local_dir}")
     print(f"Open: {url}")
+    try:
+        items, index_state = config.get_items_snapshot(refresh=False)
+        print(
+            f"Index: {len(items)} cached media items (source={index_state.get('source')}, "
+            f"complete={index_state.get('complete')}, refreshing={index_state.get('refreshing')})"
+        )
+    except Exception as exc:
+        print(f"Index seed failed: {exc}", file=sys.stderr)
     print("Press Ctrl+C to stop.")
     if args.open:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
