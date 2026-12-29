@@ -1,0 +1,72 @@
+name: iOS simulator smoke test
+
+on:
+  push:
+    paths:
+      - ".github/workflows/simulator-smoke.yml"
+  workflow_dispatch:
+
+jobs:
+  simulator:
+    name: Launch app in iOS Simulator
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install XcodeGen
+        run: |
+          mkdir -p "$HOME/.local"
+          curl -fsSL -o /tmp/xcodegen.zip \
+            https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip
+          unzip -q /tmp/xcodegen.zip -d "$HOME/.local"
+          echo "$HOME/.local/xcodegen/bin" >> "$GITHUB_PATH"
+
+      - name: Generate Xcode project
+        working-directory: ios/PhotoBackup
+        run: xcodegen generate
+
+      - name: Build for simulator
+        working-directory: ios/PhotoBackup
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project PhotoBackup.xcodeproj \
+            -scheme PhotoBackup \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$PWD/build-sim" \
+            CODE_SIGNING_ALLOWED=NO \
+            build | tee build-sim.log
+
+      - name: Boot simulator and launch app
+        run: |
+          set -euo pipefail
+          UDID=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          for runtime, devices in data["devices"].items():
+              for device in devices:
+                  if device.get("isAvailable") and device["name"].startswith("iPhone"):
+                      print(device["udid"])
+                      raise SystemExit
+          raise SystemExit("No available iPhone simulator")
+          ')
+          echo "Simulator UDID: $UDID"
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+          APP="ios/PhotoBackup/build-sim/Build/Products/Debug-iphonesimulator/PhotoBackup.app"
+          test -d "$APP"
+          xcrun simctl install "$UDID" "$APP"
+          xcrun simctl launch "$UDID" com.yg.PhotoBackup
+          sleep 6
+          if xcrun simctl spawn "$UDID" launchctl list | grep -q "com.yg.PhotoBackup"; then
+            echo "PhotoBackup is still running in the simulator."
+          else
+            echo "PhotoBackup is not running; collecting logs..."
+            xcrun simctl spawn "$UDID" log show --last 90s --style compact \
+              --predicate 'process == "PhotoBackup" OR eventMessage CONTAINS "PhotoBackup"' || true
+            exit 1
+          fi
