@@ -27,6 +27,8 @@
 - iOS 客户端：`ios/PhotoBackup/`（SwiftUI + PhotoKit，需 macOS/Xcode 编译）
 - S3 镜像：继续用上一轮的 `scripts/configure-rclone-s3.ps1` 和 `scripts/rclone-sync.ps1`
 - MinIO 双写：服务端 v0.2.0 已直接对接你的 MinIO（本地落盘 + S3 同步 + 删除前双重校验），见 [MINIO.md](MINIO.md)
+- iOS 直传 MinIO：App 可跳过电脑，直接签名 PUT 到 MinIO；电脑开机后从 MinIO 补齐本地。App 内填写 MinIO 配置即可启用
+- MinIO 画廊：见 [GALLERY.md](GALLERY.md)，可浏览照片/视频、勾选同步到本地或打包 ZIP 下载
 
 这套软件和成品 App 的差异在文末“v0.1 边界与路线图”里写清楚了。先跑通“手机 → PC → 校验 → 删除”，再补后台自动上传和 S3 确认。
 

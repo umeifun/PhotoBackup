@@ -1,6 +1,6 @@
 # iPhone 照片/视频自动备份到 PC 或 S3（Windows）
 
-> 想自己写软件：本项目已加入 Python 服务端、SwiftUI iOS 客户端和完整开发路线，见 [SELFHOST.md](SELFHOST.md)。服务端 v0.2.0 已接入 MinIO S3 双写与双重校验，见 [MINIO.md](MINIO.md)。这一页保留为“使用现成工具”的对比与操作手册。
+> 想自己写软件：本项目已加入 Python 服务端、SwiftUI iOS 客户端和完整开发路线，见 [SELFHOST.md](SELFHOST.md)。服务端 v0.2.0 已接入 MinIO S3 双写与双重校验，见 [MINIO.md](MINIO.md)；iOS 支持 MinIO 直传；本地照片浏览器见 [GALLERY.md](GALLERY.md)。这一页保留为“使用现成工具”的对比与操作手册。
 
 ## 结论
 

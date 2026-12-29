@@ -122,7 +122,7 @@ S3 mirror: http://192.168.31.111:9000 bucket=iphone-backup prefix=photos
 
 如果 MinIO 在上传时临时不可用，上传返回 503；App 显示失败并可以重试。已落地的本地文件会保留，重试时复用本地文件再补传 MinIO。如果 MinIO 在 `verify` 时不可用，接口返回 503，App 不会删除手机上的资源。
 
-> 关键限制：电脑关机期间，手机仍然连接电脑上的 `8787` 服务端，所以新照片到不了 MinIO；开机后从 MinIO 同步自然也拉不到这些照片。开机自动下载解决的是“MinIO 里有、电脑本地缺失/损坏”的恢复与收敛。要让电脑关机时也持续备份，需要把 `photo_backup_server.py` 放到常开的 MinIO 主机上运行（App 服务器地址改成那台主机），或改 App 直传 MinIO；仅靠 MinIO 的 S3 账号无法远程部署服务端。
+> 关键限制：若手机仍使用“电脑服务端”上传模式，电脑关机期间新照片到不了 MinIO；开机后从 MinIO 同步也拉不到这些照片。要覆盖这种情况，iOS App 已加入 **MinIO 直传模式**：在 App 内填写 `iphone-upload` 的 Access Key/Secret Key 后，新资源会直接 PUT 到 MinIO，不再依赖电脑开机；旧的上传记录仍然通过电脑服务端 `/verify` 校验。电脑开机后服务端会把 MinIO 中新增对象拉到本地。
 
 ## 安全说明
 
@@ -133,6 +133,18 @@ S3 mirror: http://192.168.31.111:9000 bucket=iphone-backup prefix=photos
 - 没有 `s3:DeleteObject` 权限，误删保护更强。需要清理 MinIO 对象时使用 root 或 MinIO 控制台。
 - `minio.json` 应只允许当前 Windows 用户读取；不要提交到 git 或发给别人。
 - bucket 没有设置公开访问；所有访问都走内网地址 `192.168.31.111`。
+
+## iOS MinIO 直传
+
+- MinIO 新建了专用用户 `iphone-upload`，策略 `iphone-upload-rw`：只能对 `iphone-backup/photos/*` 执行 Put/Get、列 bucket，不能删除对象。
+- iOS App 设置里填写 Endpoint、Bucket、Prefix、Region、Access Key、Secret Key；App 使用自实现的 AWS SigV4 直接 PUT 到 MinIO，并在 PUT 后 HEAD 校验大小。
+- App 本地保存 `s3UploadRecords`（uploadKey → S3 object key/size）；“释放空间”时对直传记录直接 HEAD MinIO，对旧记录才调用电脑服务端 `/verify`。电脑不在线时，旧记录对应的资源会被跳过。
+- 对象 key 与电脑服务端一致：`photos/YYYY/MM/<日期>_<sha256>_<原文件名>`，因此电脑启动时的 MinIO→本地同步可以直接识别。
+- 直传不写电脑服务端的 SQLite；电脑只负责从 MinIO 拉回本地副本，画廊也不依赖 SQLite。
+
+## 相关软件
+
+- [GALLERY.md](GALLERY.md)：在电脑上浏览 MinIO 里的照片和视频，支持多选同步到本地、ZIP 下载、HEIC 缩略图和视频转码预览。
 
 ## 已验证内容
 

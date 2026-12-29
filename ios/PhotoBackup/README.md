@@ -1,6 +1,6 @@
 # PhotoBackup iOS 客户端（v0.1）
 
-这是配合 `server/photo_backup_server.py` 使用的原生 SwiftUI 客户端。  
+这是配合 MinIO（直传模式）或 `server/photo_backup_server.py`（备用模式）使用的原生 SwiftUI 客户端。  
 需要 **macOS + Xcode 15 或更新版本** 编译；Windows 上可以写代码，但 iOS 目标必须用 Xcode / macOS SDK 构建。
 
 ## 不买 Mac 也能编译
@@ -34,10 +34,33 @@ open PhotoBackup.xcodeproj
 
 ## 使用前准备
 
-- 在 Windows 上启动服务端，记下终端输出的 `Server URL`（例如 `http://192.168.1.10:8787`）和 token 文件里的 token。
-- iPhone 和 PC 连接同一个 Wi-Fi。
-- 在 App 的“服务器”里填入 URL 和 token，点“保存并测试连接”。
-- 首次点“开始备份”时允许“完全访问照片”。备份期间请把 App 保持在前台，v0.1 还没有后台 URLSession。
+### MinIO 直传（推荐，电脑关机也能上传）
+
+在 App 的 **MinIO 直传** 区域填：
+
+| 字段 | 值 |
+|---|---|
+| Endpoint | `http://192.168.31.111:9000` |
+| Bucket | `iphone-backup` |
+| Prefix | `photos` |
+| Region | `us-east-1` |
+| Access Key | `iphone-upload` |
+| Secret Key | 向管理员/配置文件获取，仅存 Keychain |
+
+点“保存并测试 MinIO”，成功后开始备份，照片/视频会直接 PUT 到 MinIO，不依赖电脑上的服务端。
+
+- 直传使用 App 内实现的 AWS SigV4；PUT 成功后会 HEAD 校验对象大小，再记为已上传。
+- “释放手机空间”会对直传记录调用 MinIO HEAD；旧的上传记录需要电脑服务端在线调用 `/verify` 校验，电脑不在线时会跳过那些旧项目。
+- 旧状态保存在 `uploadedKeys`；直传记录保存在 `s3UploadRecords`（uploadKey → S3 key/大小）。
+- 最小 iOS 版本保持 15.0。
+
+### 电脑服务端（旧记录 / 备用）
+
+- 在 Windows 上启动服务端，记下 `Server URL`（例如 `http://192.168.31.245:8787`）和 token。
+- 在“电脑服务端（可选）”区域填 URL、token，点“保存并测试服务器”。
+- 没有填 MinIO 配置时，上传仍走原来的服务器路径。
+
+首次点“开始备份”时允许“完全访问照片”。备份期间请把 App 保持在前台；后台自动备份还没有实现。
 
 ## 文件说明
 
@@ -46,18 +69,19 @@ open PhotoBackup.xcodeproj
 | `PhotoBackupApp.swift` | App 入口与依赖注入 |
 | `ContentView.swift` | 服务器设置、备份、释放空间、日志界面 |
 | `BackupEngine.swift` | PhotoKit 读取、上传队列、状态保存、删除前校验 |
-| `APIClient.swift` | `/api/v1/upload`、`/verify`、`/health` 客户端 |
-| `Keychain.swift` | token 存入 Keychain |
+| `APIClient.swift` | `/api/v1/upload`、`/verify`、`/health` 客户端（备用服务器模式） |
+| `S3Client.swift` | AWS SigV4 签名、MinIO PUT/HEAD、对象 key 生成 |
+| `Keychain.swift` | token 与 MinIO Secret Key 存入 Keychain |
 | `Info.plist` | 照片权限、局域网访问、本地 HTTP 的 ATS 例外 |
 
-## v0.1 的范围
+## 当前范围
 
 - 上传每个 `PHAssetResource` 原始文件（包含 Live Photo 的 paired video、编辑照片的 adjustment data 等）。
-- 每个资源单独上传；服务器按 SHA-256 去重。
-- 本地记录已上传的 upload key，重复运行只补传缺的部分。
-- “释放手机空间”会先调用服务端 `/verify`，确认文件存在且大小一致，再删除对应 `PHAsset`。
-- 备份和删除都需要 App 在前台；后台自动备份留到 v0.2。
-- App 只验证 PC 服务端；R2/S3 是另一条 `rclone copy` 链路，删除前请先跑 S3 镜像。
+- MinIO 直传：每个资源单独 SigV4 PUT；同目录已有记录按 upload key 跳过。
+- 服务器模式：沿用原有 `/api/v1/upload` 和去重逻辑，仅在 MinIO 配置不完整时使用。
+- “释放手机空间”：直传记录 HEAD MinIO；旧记录调用服务器 `/verify`（v0.2 会同时检查本地和 MinIO）。
+- 备份和删除都需要 App 在前台；后台自动备份尚未实现。
+- 对象大于 5GB 的视频目前走单次 PutObject，会超出 S3 单对象 PUT 限制（后续可加分片）。
 - 删除后资源会进入 iOS“最近删除”，需要手动清空才会立即释放空间。
 - iCloud Photos 开启时，删除会同步到 iCloud；如果 iCloud 还有用，请不要使用“释放空间”。
 

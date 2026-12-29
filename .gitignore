@@ -1,5 +1,6 @@
 # Local runtime data and downloaded build artifacts
 server/minio.json
+gallery/cache/
 artifacts/
 logs/
 __pycache__/
