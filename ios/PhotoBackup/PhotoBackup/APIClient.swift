@@ -105,13 +105,17 @@ enum APIClient {
         meta: UploadMeta
     ) async throws -> UploadResponse {
         let url = try endpoint(base: serverURL, path: "/api/v1/upload")
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.timeoutInterval = 60 * 60
-        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        // NSMutableURLRequest keeps the request setup on the ObjC Foundation API
+        // that exists on iOS 15; the newer URLRequest overlay accessor is not
+        // available on older systems.
+        let mutableRequest = NSMutableURLRequest(url: url)
+        mutableRequest.httpMethod = "POST"
+        mutableRequest.timeoutInterval = 60 * 60
+        mutableRequest.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        mutableRequest.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         let metaData = try JSONEncoder().encode(meta)
-        request.setValue(metaData.base64EncodedString(), forHTTPHeaderField: "X-Photo-Meta")
+        mutableRequest.setValue(metaData.base64EncodedString(), forHTTPHeaderField: "X-Photo-Meta")
+        let request = mutableRequest as URLRequest
 
         let (data, response) = try await session.upload(for: request, fromFile: fileURL)
         try validate(data: data, response: response)
@@ -120,11 +124,12 @@ enum APIClient {
 
     static func verify(serverURL: String, token: String, keys: [String]) async throws -> VerifyResponse {
         let url = try endpoint(base: serverURL, path: "/api/v1/verify")
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONEncoder().encode(VerifyRequest(keys: keys))
+        let mutableRequest = NSMutableURLRequest(url: url)
+        mutableRequest.httpMethod = "POST"
+        mutableRequest.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        mutableRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        mutableRequest.httpBody = try JSONEncoder().encode(VerifyRequest(keys: keys))
+        let request = mutableRequest as URLRequest
 
         let (data, response) = try await session.data(for: request)
         try validate(data: data, response: response)
