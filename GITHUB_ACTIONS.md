@@ -3,13 +3,15 @@
 项目已经带有 workflow：
 
 - `.github/workflows/ios-build.yml`
-- 运行环境：`macos-26`（截至 2026-12 默认带 Xcode 26.6 / iOS 26.5 SDK）
+- 运行环境：`macos-15-intel`（截至 2026-12 默认带 Xcode 16.4 / iOS 18.5 SDK）
 - 产物：未签名的 `PhotoBackup-unsigned.ipa`
 - 触发：推送 `ios/PhotoBackup/**` 或手动 `workflow_dispatch`
 
 这套流程只做编译打包，不需要 Apple Developer 账号或任何 Secrets。
 
-> `macos-26` 目前是 GitHub 的稳定 ARM64 镜像。`macos-15` 在 2027 年会逐步退役；如果遇到队列拥堵，也可以临时换成 `macos-15-intel` 或 `macos-latest`。本项目使用 iOS 17 部署目标，Xcode 16 和 26 都能编译。
+> 当前使用 `macos-15-intel`：实测 `macos-15` 和 `macos-26` 的 ARM64 队列等待时间很长，换成 Intel 镜像后几分钟内就跑完了。如果 Intel 队列也拥堵，可以换成 `macos-26` 或 `macos-latest`。本项目使用 iOS 17 部署目标，Xcode 16 和 26 都能编译。
+
+首次成功构建记录（2026-12-29）：[run 52445873028](https://github.com/umeifun/PhotoBackup/actions/runs/52445873028)，全部步骤成功，已产出 `PhotoBackup-unsigned-ipa` 和 `xcodebuild-log`。
 
 ---
 
@@ -102,12 +104,12 @@ GitHub 产出的是**未签名 IPA**，不能直接装到 iPhone；需要用自�
 - **`PhotoBackup.app` 不存在**：查看完整日志，通常是构建提前失败；产物路径为 `ios/PhotoBackup/build/Build/Products/Release-iphoneos/PhotoBackup.app`。
 - **YAML 格式错误**：workflow 文件位于 `.github/workflows/ios-build.yml`，注意缩进。
 - **macOS 额度用完**：把仓库改为 public（标准 runner 免费）或等到下个月额度重置；也可以先在本机/朋友的 Mac 上编译。
-- **`macos-26` 镜像不可用**：把 `runs-on: macos-26` 改为 `macos-15-intel` 或 `macos-latest`。
+- **`macos-15-intel` 镜像不可用**：把 `runs-on` 改为 `macos-26`、`macos-15` 或 `macos-latest`。
 - **想指定 Xcode 版本**：在构建前加一步：
 
   ```yaml
   - name: Select Xcode
-    run: sudo xcode-select -s /Applications/Xcode_26.6.app
+    run: sudo xcode-select -s /Applications/Xcode_16.4.app
   ```
 
   路径以运行日志里列出的 Xcode 版本为准。

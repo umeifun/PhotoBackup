@@ -5,7 +5,7 @@
 
 ## 不买 Mac 也能编译
 
-仓库已带 [GitHub Actions 工作流](../../.github/workflows/ios-build.yml)，会把 Xcode 工程生成、无签名 IPA 构建和 artifact 上传全部放到 GitHub 的 `macos-26` runner 上执行。步骤、产物下载和 Sideloadly 签名安装见 [GITHUB_ACTIONS.md](../../GITHUB_ACTIONS.md)。
+仓库已带 [GitHub Actions 工作流](../../.github/workflows/ios-build.yml)，会把 Xcode 工程生成、无签名 IPA 构建和 artifact 上传全部放到 GitHub 的 `macos-15-intel` runner 上执行。步骤、产物下载和 Sideloadly 签名安装见 [GITHUB_ACTIONS.md](../../GITHUB_ACTIONS.md)。
 
 ## 生成并打开工程
 
