@@ -7,14 +7,41 @@ struct ContentView: View {
     var body: some View {
         NavigationView {
             Form {
-                Section(header: Text("服务器")) {
-                    TextField("http://192.168.1.10:8787", text: $engine.serverURL)
+                Section(header: Text("MinIO 直传")) {
+                    TextField("http://192.168.31.111:9000", text: $engine.minioEndpoint)
+                        .textInputAutocapitalization(.never)
+                        .keyboardType(.URL)
+                    TextField("Bucket", text: $engine.minioBucket)
+                        .textInputAutocapitalization(.never)
+                    TextField("Prefix（例如 photos）", text: $engine.minioPrefix)
+                        .textInputAutocapitalization(.never)
+                    TextField("Region", text: $engine.minioRegion)
+                        .textInputAutocapitalization(.never)
+                    TextField("Access Key", text: $engine.minioAccessKey)
+                        .textInputAutocapitalization(.never)
+                    SecureField("Secret Key", text: $engine.minioSecretKey)
+                    Button("保存并测试 MinIO") {
+                        Task { await engine.saveMinioAndTest() }
+                    }
+                    Text(engine.minioStatusText)
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                    Text("填写后照片会直接上传到 MinIO，不需要电脑开机。")
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                }
+
+                Section(header: Text("电脑服务端（可选：旧记录校验 / 备用）")) {
+                    TextField("http://192.168.31.245:8787", text: $engine.serverURL)
                         .textInputAutocapitalization(.never)
                         .keyboardType(.URL)
                     SecureField("API Token", text: $engine.token)
-                    Button("保存并测试连接") {
+                    Button("保存并测试服务器") {
                         Task { await engine.saveAndTest() }
                     }
+                }
+
+                Section(header: Text("备份")) {
                     Text(engine.statusText)
                         .font(.footnote)
                         .foregroundColor(.secondary)
@@ -23,9 +50,6 @@ struct ContentView: View {
                             .font(.footnote)
                             .foregroundColor(.red)
                     }
-                }
-
-                Section(header: Text("备份")) {
                     HStack {
                         Text("相册")
                         Spacer()
@@ -69,7 +93,7 @@ struct ContentView: View {
                 }
 
                 Section(header: Text("释放手机空间")) {
-                    Text("只处理备份记录完整、且 PC 服务端确认文件存在的项目。S3 镜像由 rclone 单独执行，开启删除前请先确认镜像成功。iCloud 照片开启时，删除会同步到 iCloud；清空“最近删除”后空间才会立即释放。")
+                    Text("新直传记录用 MinIO HEAD 校验；旧的上传记录需要电脑服务端在线校验。iCloud 照片开启时，删除会同步到 iCloud；清空“最近删除”后空间才会立即释放。")
                         .font(.footnote)
                     Button("扫描可释放项目") {
                         Task { await engine.prepareFreeUpSpace() }
@@ -105,7 +129,7 @@ struct ContentView: View {
                     Task { await engine.deletePendingAssets() }
                 }
             } message: {
-                Text("将删除 \(engine.pendingDeletionCount) 个已通过服务器校验的项目。删除后会进入“最近删除”，需要手动清空才能立即释放空间。")
+                Text("将删除 \(engine.pendingDeletionCount) 个已通过校验的项目。删除后会进入“最近删除”，需要手动清空才能立即释放空间。")
             }
         }
         .navigationViewStyle(StackNavigationViewStyle())
