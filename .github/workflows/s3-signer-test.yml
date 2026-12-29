@@ -1,0 +1,116 @@
+name: S3 SigV4 signer test
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "ios/PhotoBackup/PhotoBackup/S3Client.swift"
+      - ".github/workflows/s3-signer-test.yml"
+
+jobs:
+  signer:
+    name: Compile and test S3Client against MinIO
+    runs-on: macos-15-intel
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install MinIO server
+        run: |
+          brew install minio
+          minio --version
+
+      - name: Start MinIO
+        run: |
+          mkdir -p /tmp/minio-sigtest-data
+          MINIO_ROOT_USER=testadmin MINIO_ROOT_PASSWORD=testsecret123 \
+            nohup minio server /tmp/minio-sigtest-data --address 127.0.0.1:9000 > /tmp/minio-sigtest.log 2>&1 &
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:9000/minio/health/live > /dev/null; then
+              echo "MinIO is ready"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "MinIO did not become ready"
+          exit 1
+
+      - name: Create test bucket
+        run: |
+          python3 -m pip install --quiet --user boto3
+          python3 - <<'PY'
+          import boto3, time
+          from botocore.config import Config
+          client = boto3.client(
+              "s3",
+              endpoint_url="http://127.0.0.1:9000",
+              aws_access_key_id="testadmin",
+              aws_secret_access_key="testsecret123",
+              region_name="us-east-1",
+              config=Config(signature_version="s3v4", s3={"addressing_style": "path"}),
+          )
+          for attempt in range(20):
+              try:
+                  client.create_bucket(Bucket="test-bucket")
+                  print("bucket created")
+                  break
+              except Exception as exc:
+                  print("retry", exc)
+                  time.sleep(2)
+          else:
+              raise SystemExit(1)
+          PY
+
+      - name: Compile and run Swift S3 signer test
+        run: |
+          mkdir -p .ci
+          cat > .ci/runner.swift <<'SWIFT'
+          import Foundation
+
+          @main
+          struct S3SignerTest {
+              static func main() async {
+                  let config = MinIOConfig(
+                      endpoint: "http://127.0.0.1:9000",
+                      bucket: "test-bucket",
+                      prefix: "photos",
+                      region: "us-east-1",
+                      accessKey: "testadmin",
+                      secretKey: "testsecret123"
+                  )
+                  do {
+                      try await S3Client.testConnection(config: config)
+                      let data = Data("hello sigv4".utf8)
+                      let fileURL = FileManager.default.temporaryDirectory
+                          .appendingPathComponent("sigtest-\(UUID().uuidString).bin")
+                      try data.write(to: fileURL)
+                      defer { try? FileManager.default.removeItem(at: fileURL) }
+
+                      let sha = try S3Client.sha256Hex(fileURL: fileURL)
+                      let key = S3KeyBuilder.objectKey(
+                          prefix: config.prefix,
+                          createdAt: Date(),
+                          sha256: sha,
+                          originalFilename: "签名测试.bin"
+                      )
+                      try await S3Client.putObject(config: config, fileURL: fileURL, key: key, payloadSHA256: sha)
+                      let size = try await S3Client.headObject(config: config, key: key)
+                      guard size == Int64(data.count) else {
+                          print("SIZE_MISMATCH", String(describing: size))
+                          exit(2)
+                      }
+                      print("SIGNER_OK", key)
+                  } catch {
+                      print("SIGNER_FAIL", error)
+                      exit(1)
+                  }
+              }
+          }
+          SWIFT
+          xcrun swiftc ios/PhotoBackup/PhotoBackup/S3Client.swift .ci/runner.swift -o .ci/s3test
+          .ci/s3test
+
+      - name: Show MinIO log on failure
+        if: failure()
+        run: tail -n 100 /tmp/minio-sigtest.log || true
