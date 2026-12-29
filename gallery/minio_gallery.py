@@ -80,7 +80,9 @@ class GalleryConfig:
         local_dir: Path,
         cache_dir: Path,
         web_dir: Path,
+        allow_refresh: bool = True,
     ):
+        self.allow_refresh = allow_refresh
         config = json.loads(config_path.read_text(encoding="utf-8"))
         self.endpoint = str(config["endpoint"]).rstrip("/")
         self.bucket = str(config["bucket"])
@@ -363,7 +365,7 @@ class GalleryConfig:
                 or not self._items_complete
                 or (self._items_updated > 0 and time.time() - self._items_updated > 600)
             )
-            if should_refresh and not self._items_refreshing:
+            if should_refresh and self.allow_refresh and not self._items_refreshing:
                 self._items_refreshing = True
                 self._items_refresh_error = ""
                 threading.Thread(target=self._refresh_items_worker, daemon=True).start()
@@ -961,6 +963,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8899)
     parser.add_argument("--open", action="store_true", help="open the gallery in the default browser")
+    parser.add_argument("--no-refresh", action="store_true", help="serve the cached index only without listing MinIO in the background")
     return parser
 
 
@@ -976,6 +979,7 @@ def main(argv: list[str] | None = None) -> int:
         Path(args.local_dir).expanduser(),
         cache_dir,
         web_dir,
+        allow_refresh=not args.no_refresh,
     )
     try:
         config.client.head_bucket(Bucket=config.bucket)
