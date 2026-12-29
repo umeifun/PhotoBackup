@@ -50,11 +50,11 @@ Release 工作流会从 GitHub Actions Secrets 读取 `MINIO_ACCESS_KEY` / `MINI
 - 最小 iOS 版本保持 15.0。
 - App 内的 **图库 → 在手机上浏览 MinIO 照片/视频** 会直接 `ListObjectsV2` 读取 MinIO，并用预签名 URL 显示图片（HEIC 直接显示）和播放视频；电脑关机也能看。
 
-### 电脑服务端（旧记录 / 备用）
+### 电脑服务端（旧记录 / 备用，已内置）
 
-- 在 Windows 上启动服务端，记下 `Server URL`（例如 `http://192.168.31.245:8787`）和 token。
-- 在“电脑服务端（可选）”区域填 URL、token，点“保存并测试服务器”。
-- 没有填 MinIO 配置时，上传仍走原来的服务器路径。
+- Release 构建同时从 GitHub Actions Secrets `PHOTO_SERVER_URL` / `PHOTO_SERVER_TOKEN` 注入电脑服务端地址和 token。
+- App 界面上已经没有任何 Key/Token 输入框；安装后直接使用。
+- 旧的上传记录在“释放空间”时仍需电脑服务端在线；没有旧记录时完全不需要电脑。
 
 首次点“开始备份”时允许“完全访问照片”。备份期间请把 App 保持在前台；后台自动备份还没有实现。
 

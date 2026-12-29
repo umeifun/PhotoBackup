@@ -74,8 +74,13 @@ final class BackupEngine: ObservableObject {
             savedRecords = [:]
         }
 
-        serverURL = savedURL
-        token = savedToken
+        if !MinioBuildConfig.serverURL.isEmpty && !MinioBuildConfig.serverToken.isEmpty {
+            serverURL = MinioBuildConfig.serverURL
+            token = MinioBuildConfig.serverToken
+        } else {
+            serverURL = savedURL
+            token = savedToken
+        }
 
         let builtAccessKey = MinioBuildConfig.accessKey
         let builtSecretKey = MinioBuildConfig.secretKey
