@@ -22,7 +22,7 @@ open PhotoBackup.xcodeproj
 
 - Product Bundle Identifier：改成你自己的唯一 ID
 - Info.plist：使用本目录的 `PhotoBackup/Info.plist`（或把这些键复制到工程）
-- Deployment Target：iOS 17.0
+- Deployment Target：iOS 15.0
 
 ## 签名与真机
 

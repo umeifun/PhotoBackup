@@ -9,7 +9,7 @@
 
 这套流程只做编译打包，不需要 Apple Developer 账号或任何 Secrets。
 
-> 当前使用 `macos-15-intel`：实测 `macos-15` 和 `macos-26` 的 ARM64 队列等待时间很长，换成 Intel 镜像后几分钟内就跑完了。如果 Intel 队列也拥堵，可以换成 `macos-26` 或 `macos-latest`。本项目使用 iOS 17 部署目标，Xcode 16 和 26 都能编译。
+> 当前使用 `macos-15-intel`：实测 `macos-15` 和 `macos-26` 的 ARM64 队列等待时间很长，换成 Intel 镜像后几分钟内就跑完了。如果 Intel 队列也拥堵，可以换成 `macos-26` 或 `macos-latest`。本项目使用 iOS 15.0 部署目标（需兼容 iPhone 13 / iOS 15.0.1），Xcode 16 和 26 都能编译。
 
 首次成功构建记录（2026-12-29）：[run 52445873028](https://github.com/umeifun/PhotoBackup/actions/runs/52445873028)，全部步骤成功，已产出 `PhotoBackup-unsigned-ipa` 和 `xcodebuild-log`。
 

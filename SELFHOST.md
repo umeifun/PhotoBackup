@@ -114,7 +114,7 @@ open PhotoBackup.xcodeproj
 3. 连接 iPhone，选择设备后 Run。首次真机运行需要在 iPhone 设置里开启“开发者模式”。
 4. 免费 Apple ID 的签名一般 7 天过期；长期自用建议加入 Apple Developer Program。
 
-如果不想用 XcodeGen，也可以新建一个 SwiftUI iOS App，把 `ios/PhotoBackup/PhotoBackup/` 下的 `.swift` 和 `Info.plist` 拖进工程，设置同样的 Info.plist 权限和 iOS 17 部署目标。更细的说明见 `ios/PhotoBackup/README.md`。
+如果不想用 XcodeGen，也可以新建一个 SwiftUI iOS App，把 `ios/PhotoBackup/PhotoBackup/` 下的 `.swift` 和 `Info.plist` 拖进工程，设置同样的 Info.plist 权限和 iOS 15.0 部署目标。更细的说明见 `ios/PhotoBackup/README.md`。
 
 ### 没有 Mac 怎么办
 
