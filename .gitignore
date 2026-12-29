@@ -1,4 +1,5 @@
-# Local runtime data
+# Local runtime data and downloaded build artifacts
+artifacts/
 logs/
 __pycache__/
 *.pyc
