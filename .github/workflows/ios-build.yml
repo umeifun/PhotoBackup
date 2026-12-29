@@ -1,0 +1,84 @@
+name: iOS unsigned build
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "ios/PhotoBackup/**"
+      - ".github/workflows/ios-build.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build unsigned IPA (macOS runner)
+    runs-on: macos-15
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Show Xcode and SDK versions
+        run: |
+          xcodebuild -version
+          xcode-select -p
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ios/PhotoBackup
+        run: xcodegen generate
+
+      - name: Build app for iPhone (unsigned)
+        working-directory: ios/PhotoBackup
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project PhotoBackup.xcodeproj \
+            -scheme PhotoBackup \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$PWD/build" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            build | tee build.log
+
+      - name: Package unsigned IPA
+        working-directory: ios/PhotoBackup
+        run: |
+          set -euo pipefail
+          APP="$PWD/build/Build/Products/Release-iphoneos/PhotoBackup.app"
+          test -d "$APP"
+          rm -rf build/ipa
+          mkdir -p build/ipa/Payload
+          cp -R "$APP" build/ipa/Payload/
+          (cd build/ipa && zip -qry ../PhotoBackup-unsigned.ipa Payload)
+          ls -lh build/PhotoBackup-unsigned.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: PhotoBackup-unsigned-ipa
+          path: ios/PhotoBackup/build/PhotoBackup-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: xcodebuild-log
+          path: ios/PhotoBackup/build.log
+          if-no-files-found: ignore
+          retention-days: 14

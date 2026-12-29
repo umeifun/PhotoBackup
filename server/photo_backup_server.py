@@ -1,0 +1,610 @@
+#!/usr/bin/env python3
+"""Self-hosted iPhone photo/video backup server.
+
+Run with Python 3.10+ and only the standard library:
+
+    python photo_backup_server.py --archive D:\\iPhoneArchive
+
+The server stores uploaded files under <archive>/library/YYYY/MM and keeps
+metadata in <archive>/_server/photo_backup.sqlite3. It never deletes local
+archive files. The iOS client is responsible for deleting a phone copy only
+after the server acknowledges the upload.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import binascii
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import socket
+import sqlite3
+import sys
+import threading
+import time
+import uuid
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+VERSION = "0.1.0"
+DEFAULT_ARCHIVE = r"D:\iPhoneArchive"
+CHUNK_SIZE = 1024 * 1024
+MAX_JSON_BODY = 16 * 1024 * 1024
+MAX_META_HEADER = 16 * 1024
+MAX_UPLOAD_KEY_LENGTH = 256
+MAX_FILENAME_LENGTH = 512
+
+INVALID_FILENAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+SAFE_EXT_CHARS = re.compile(r"[^A-Za-z0-9.]")
+
+
+def now_iso() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def unlink_quiet(path: Path) -> None:
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
+def sanitize_filename(filename: str, sha256: str) -> str:
+    """Return a Windows-safe basename while keeping unicode and extension."""
+    base = os.path.basename(filename.replace("\\", "/")).strip()
+    base = INVALID_FILENAME_CHARS.sub("_", base).strip(" .")
+    if not base:
+        return f"{sha256[:16]}.bin"
+
+    stem, ext = os.path.splitext(base)
+    stem = stem.strip(" .")[:80] or sha256[:16]
+    ext = SAFE_EXT_CHARS.sub("", ext)[:16]
+    # Windows reserved device names are harmless here because every archived
+    # name gets a date/sha prefix, but strip trailing dots/spaces anyway.
+    return f"{stem}{ext}"
+
+
+def local_ipv4_addresses() -> list[str]:
+    ips: set[str] = set()
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ips.add(info[4][0])
+    except OSError:
+        pass
+
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.connect(("8.8.8.8", 80))
+            ips.add(sock.getsockname()[0])
+        finally:
+            sock.close()
+    except OSError:
+        pass
+
+    return sorted(ip for ip in ips if not ip.startswith("127."))
+
+
+class ServerConfig:
+    def __init__(self, archive: Path, token: str):
+        self.archive = archive.expanduser().resolve()
+        self.library = self.archive / "library"
+        self.state_dir = self.archive / "_server"
+        self.incoming = self.state_dir / "incoming"
+        self.db_path = self.state_dir / "photo_backup.sqlite3"
+        self.token = token
+        self.write_lock = threading.Lock()
+
+    def prepare(self) -> None:
+        self.library.mkdir(parents=True, exist_ok=True)
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.incoming.mkdir(parents=True, exist_ok=True)
+        conn = self.connect()
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS uploads (
+                    upload_key TEXT PRIMARY KEY,
+                    device_id TEXT NOT NULL DEFAULT '',
+                    asset_id TEXT NOT NULL DEFAULT '',
+                    filename TEXT NOT NULL,
+                    resource_kind TEXT NOT NULL DEFAULT '',
+                    created_at REAL,
+                    sha256 TEXT NOT NULL,
+                    stored_path TEXT NOT NULL,
+                    size INTEGER NOT NULL,
+                    received_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_uploads_sha256 ON uploads (sha256)"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path, timeout=30.0)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def safe_archive_path(self, relative_path: str) -> Path | None:
+        """Resolve a DB-stored path and refuse anything outside the archive."""
+        try:
+            candidate = (self.archive / relative_path).resolve()
+            candidate.relative_to(self.archive)
+        except (OSError, ValueError):
+            return None
+        return candidate
+
+    def new_stored_path(self, created_at: float | None, filename: str, sha256: str) -> tuple[Path, Path]:
+        try:
+            timestamp = float(created_at or 0)
+            if timestamp <= 0:
+                raise ValueError
+            moment = datetime.fromtimestamp(timestamp)
+        except (TypeError, ValueError, OSError, OverflowError):
+            moment = datetime.now()
+
+        folder = self.library / f"{moment:%Y}" / f"{moment:%m}"
+        safe_name = sanitize_filename(filename, sha256)
+        # The full content hash makes the filename unique for practical purposes.
+        archive_name = f"{moment:%Y%m%d-%H%M%S}_{sha256}_{safe_name}"
+        relative = folder.relative_to(self.archive) / archive_name
+        return relative, self.archive / relative
+
+    def store_upload(
+        self,
+        meta: dict[str, Any],
+        temp_path: Path,
+        sha256: str,
+        size: int,
+    ) -> dict[str, Any]:
+        """Deduplicate, move the temp file into the library, and record metadata."""
+        with self.write_lock:
+            conn = self.connect()
+            try:
+                existing = conn.execute(
+                    """
+                    SELECT stored_path, size
+                    FROM uploads
+                    WHERE sha256 = ?
+                    ORDER BY received_at
+                    LIMIT 1
+                    """,
+                    (sha256,),
+                ).fetchone()
+
+                duplicate = False
+                relative_path: str | None = None
+
+                if existing is not None:
+                    existing_abs = self.safe_archive_path(str(existing["stored_path"]))
+                    if (
+                        existing_abs is not None
+                        and existing_abs.is_file()
+                        and existing_abs.stat().st_size == int(existing["size"])
+                    ):
+                        relative_path = str(existing["stored_path"])
+                        duplicate = True
+                        unlink_quiet(temp_path)
+
+                if relative_path is None:
+                    relative, final_path = self.new_stored_path(
+                        meta.get("createdAt"), meta["filename"], sha256
+                    )
+                    final_path.parent.mkdir(parents=True, exist_ok=True)
+                    os.replace(temp_path, final_path)
+                    relative_path = relative.as_posix()
+
+                conn.execute(
+                    """
+                    INSERT INTO uploads (
+                        upload_key, device_id, asset_id, filename, resource_kind,
+                        created_at, sha256, stored_path, size, received_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(upload_key) DO UPDATE SET
+                        device_id = excluded.device_id,
+                        asset_id = excluded.asset_id,
+                        filename = excluded.filename,
+                        resource_kind = excluded.resource_kind,
+                        created_at = excluded.created_at,
+                        sha256 = excluded.sha256,
+                        stored_path = excluded.stored_path,
+                        size = excluded.size,
+                        received_at = excluded.received_at
+                    """,
+                    (
+                        meta["uploadKey"],
+                        meta["deviceId"],
+                        meta["assetId"],
+                        meta["filename"],
+                        meta["resourceKind"],
+                        meta.get("createdAt"),
+                        sha256,
+                        relative_path,
+                        size,
+                        now_iso(),
+                    ),
+                )
+                conn.commit()
+                return {
+                    "status": "ok",
+                    "sha256": sha256,
+                    "duplicate": duplicate,
+                    "uploadKey": meta["uploadKey"],
+                    "storedPath": relative_path,
+                    "size": size,
+                }
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+
+    def verify_keys(self, keys: list[str]) -> list[str]:
+        missing: list[str] = []
+        seen: set[str] = set()
+        with self.write_lock:
+            conn = self.connect()
+            try:
+                for key in keys:
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    row = conn.execute(
+                        "SELECT stored_path, size FROM uploads WHERE upload_key = ?",
+                        (key,),
+                    ).fetchone()
+                    if row is None:
+                        missing.append(key)
+                        continue
+                    path = self.safe_archive_path(str(row["stored_path"]))
+                    if path is None or not path.is_file():
+                        missing.append(key)
+                        continue
+                    try:
+                        actual_size = path.stat().st_size
+                    except OSError:
+                        missing.append(key)
+                        continue
+                    if actual_size != int(row["size"]):
+                        missing.append(key)
+            finally:
+                conn.close()
+        return missing
+
+
+class PhotoBackupServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, server_address: tuple[str, int], config: ServerConfig):
+        self.config = config
+        super().__init__(server_address, PhotoBackupHandler)
+
+
+class PhotoBackupHandler(BaseHTTPRequestHandler):
+    server: PhotoBackupServer
+    protocol_version = "HTTP/1.1"
+    server_version = f"PhotoBackup/{VERSION}"
+    sys_version = ""
+
+    # ----------------------------- infrastructure -----------------------------
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        timestamp = datetime.now().strftime("%H:%M:%S")
+        sys.stderr.write(f"[{timestamp}] {self.address_string()} {fmt % args}\n")
+
+    def send_json(self, status: int, payload: dict[str, Any], close: bool = False) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        if close:
+            self.send_header("Connection", "close")
+            self.close_connection = True
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+
+    def require_auth(self) -> bool:
+        header = self.headers.get("Authorization", "")
+        prefix = "Bearer "
+        provided = header[len(prefix):].strip() if header.startswith(prefix) else ""
+        if provided and hmac.compare_digest(provided, self.server.config.token):
+            return True
+        self.send_json(401, {"error": "unauthorized"}, close=True)
+        return False
+
+    def path_only(self) -> str:
+        path = urlsplit(self.path).path
+        if len(path) > 1 and path.endswith("/"):
+            path = path[:-1]
+        return path
+
+    def read_json_body(self) -> dict[str, Any] | None:
+        length_header = self.headers.get("Content-Length")
+        if length_header is None:
+            self.send_json(411, {"error": "Content-Length required"}, close=True)
+            return None
+        try:
+            length = int(length_header)
+        except ValueError:
+            self.send_json(400, {"error": "invalid Content-Length"}, close=True)
+            return None
+        if length <= 0:
+            self.send_json(400, {"error": "empty JSON body"}, close=True)
+            return None
+        if length > MAX_JSON_BODY:
+            self.send_json(413, {"error": "JSON body too large"}, close=True)
+            return None
+        raw = self.rfile.read(length)
+        if len(raw) != length:
+            self.send_json(400, {"error": "incomplete request body"}, close=True)
+            return None
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            self.send_json(400, {"error": "invalid JSON"}, close=True)
+            return None
+        if not isinstance(data, dict):
+            self.send_json(400, {"error": "JSON object expected"}, close=True)
+            return None
+        return data
+
+    def parse_upload_meta(self) -> dict[str, Any] | None:
+        raw_header = self.headers.get("X-Photo-Meta")
+        if not raw_header:
+            self.send_json(400, {"error": "X-Photo-Meta header required"}, close=True)
+            return None
+        if len(raw_header) > MAX_META_HEADER:
+            self.send_json(400, {"error": "X-Photo-Meta header too large"}, close=True)
+            return None
+        try:
+            decoded = base64.b64decode(raw_header.encode("ascii"), validate=True)
+            meta = json.loads(decoded.decode("utf-8"))
+        except (UnicodeEncodeError, UnicodeDecodeError, binascii.Error, json.JSONDecodeError):
+            self.send_json(400, {"error": "invalid X-Photo-Meta header"}, close=True)
+            return None
+        if not isinstance(meta, dict):
+            self.send_json(400, {"error": "X-Photo-Meta must contain a JSON object"}, close=True)
+            return None
+
+        upload_key = meta.get("uploadKey")
+        asset_id = meta.get("assetId", "")
+        device_id = meta.get("deviceId", "")
+        filename = meta.get("filename")
+        resource_kind = meta.get("resourceKind", "")
+        created_at = meta.get("createdAt")
+
+        if not isinstance(upload_key, str) or not upload_key.strip():
+            self.send_json(400, {"error": "uploadKey is required"}, close=True)
+            return None
+        if len(upload_key) > MAX_UPLOAD_KEY_LENGTH:
+            self.send_json(400, {"error": "uploadKey is too long"}, close=True)
+            return None
+        if not isinstance(filename, str) or not filename.strip():
+            self.send_json(400, {"error": "filename is required"}, close=True)
+            return None
+        if len(filename) > MAX_FILENAME_LENGTH:
+            self.send_json(400, {"error": "filename is too long"}, close=True)
+            return None
+        if not isinstance(asset_id, str) or not isinstance(device_id, str):
+            self.send_json(400, {"error": "assetId and deviceId must be strings"}, close=True)
+            return None
+        if not isinstance(resource_kind, str):
+            resource_kind = str(resource_kind)
+        if not isinstance(created_at, (int, float)):
+            created_at = None
+
+        return {
+            "uploadKey": upload_key.strip(),
+            "assetId": asset_id[:512],
+            "deviceId": device_id[:128],
+            "filename": filename,
+            "resourceKind": resource_kind[:32],
+            "createdAt": created_at,
+        }
+
+    # ----------------------------------- GET -----------------------------------
+
+    def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
+        path = self.path_only()
+        if path == "/api/v1/health":
+            self.send_json(200, {"ok": True, "version": VERSION})
+            return
+        if path == "/":
+            self.send_json(200, {"service": "photo-backup-server", "version": VERSION})
+            return
+        self.send_json(404, {"error": "not found"})
+
+    # ----------------------------------- POST ----------------------------------
+
+    def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
+        path = self.path_only()
+        if path == "/api/v1/upload":
+            if not self.require_auth():
+                return
+            self.handle_upload()
+            return
+        if path == "/api/v1/verify":
+            if not self.require_auth():
+                return
+            self.handle_verify()
+            return
+        self.send_json(404, {"error": "not found"}, close=True)
+
+    def handle_upload(self) -> None:
+        config = self.server.config
+        meta = self.parse_upload_meta()
+        if meta is None:
+            return
+
+        length_header = self.headers.get("Content-Length")
+        if length_header is None:
+            self.send_json(411, {"error": "Content-Length required"}, close=True)
+            return
+        try:
+            content_length = int(length_header)
+        except ValueError:
+            self.send_json(400, {"error": "invalid Content-Length"}, close=True)
+            return
+        if content_length < 0:
+            self.send_json(400, {"error": "invalid Content-Length"}, close=True)
+            return
+
+        temp_path = config.incoming / f"{uuid.uuid4().hex}.part"
+        digest = hashlib.sha256()
+        received = 0
+
+        try:
+            with temp_path.open("wb") as output:
+                remaining = content_length
+                while remaining > 0:
+                    chunk = self.rfile.read(min(CHUNK_SIZE, remaining))
+                    if not chunk:
+                        raise ConnectionError("client closed the connection before the body finished")
+                    output.write(chunk)
+                    digest.update(chunk)
+                    received += len(chunk)
+                    remaining -= len(chunk)
+                output.flush()
+                os.fsync(output.fileno())
+        except (OSError, ConnectionError) as exc:
+            unlink_quiet(temp_path)
+            self.close_connection = True
+            try:
+                self.send_json(500, {"error": f"upload failed: {exc}"}, close=True)
+            except OSError:
+                pass
+            return
+
+        sha256 = digest.hexdigest()
+        try:
+            result = config.store_upload(meta, temp_path, sha256, received)
+        except Exception as exc:  # keep the server alive and report the failure
+            unlink_quiet(temp_path)
+            self.log_error("could not store upload: %s", exc)
+            self.send_json(500, {"error": "could not store upload"}, close=True)
+            return
+
+        self.send_json(201 if not result["duplicate"] else 200, result)
+
+    def handle_verify(self) -> None:
+        payload = self.read_json_body()
+        if payload is None:
+            return
+        keys = payload.get("keys")
+        if not isinstance(keys, list) or not all(isinstance(key, str) for key in keys):
+            self.send_json(400, {"error": "keys must be an array of strings"}, close=True)
+            return
+        if len(keys) > 50000:
+            self.send_json(413, {"error": "too many keys"}, close=True)
+            return
+        missing = self.server.config.verify_keys(keys)
+        self.send_json(200, {"missing": missing})
+
+
+def load_token(token_file: Path, explicit: str | None) -> tuple[str, bool]:
+    if explicit and explicit.strip():
+        return explicit.strip(), False
+    token_file.parent.mkdir(parents=True, exist_ok=True)
+    if token_file.exists():
+        token = token_file.read_text(encoding="utf-8").strip()
+        if token:
+            return token, False
+    token = secrets.token_urlsafe(32)
+    token_file.write_text(token + "\n", encoding="utf-8")
+    return token, True
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Self-hosted iPhone photo backup server")
+    parser.add_argument(
+        "--archive",
+        default=os.environ.get("PHOTO_BACKUP_ARCHIVE", DEFAULT_ARCHIVE),
+        help="archive root (default: D:\\iPhoneArchive)",
+    )
+    parser.add_argument("--host", default="0.0.0.0", help="bind address (default: 0.0.0.0)")
+    parser.add_argument("--port", type=int, default=8787, help="TCP port (default: 8787)")
+    parser.add_argument(
+        "--token",
+        default=os.environ.get("PHOTO_BACKUP_TOKEN"),
+        help="API token; defaults to PHOTO_BACKUP_TOKEN or <archive>/_server/token.txt",
+    )
+    parser.add_argument(
+        "--token-file",
+        help="token file path (default: <archive>/_server/token.txt)",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    archive = Path(args.archive).expanduser()
+    token_file = (
+        Path(args.token_file).expanduser()
+        if args.token_file
+        else archive / "_server" / "token.txt"
+    )
+    token, created = load_token(token_file, args.token)
+    if len(token) < 16:
+        print("The API token is too short; use at least 16 characters.", file=sys.stderr)
+        return 2
+
+    config = ServerConfig(archive, token)
+    config.prepare()
+
+    try:
+        server = PhotoBackupServer((args.host, args.port), config)
+    except OSError as exc:
+        print(f"Could not listen on {args.host}:{args.port}: {exc}", file=sys.stderr)
+        return 1
+
+    print(f"Photo backup server v{VERSION}")
+    print(f"Archive: {config.archive}")
+    print(f"Token file: {token_file}")
+    if created:
+        print(f"New API token: {token}")
+    elif args.token:
+        print("API token: supplied on the command line / environment")
+    else:
+        print("API token: read from the token file above")
+
+    if args.host in ("0.0.0.0", "::"):
+        ips = local_ipv4_addresses()
+        if ips:
+            for ip in ips:
+                print(f"Server URL: http://{ip}:{args.port}")
+        else:
+            print(f"Server URL: http://<PC-IP>:{args.port}")
+    else:
+        print(f"Server URL: http://{args.host}:{args.port}")
+
+    print("Press Ctrl+C to stop.")
+    try:
+        server.serve_forever(poll_interval=0.5)
+    except KeyboardInterrupt:
+        print("\nStopping server...")
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

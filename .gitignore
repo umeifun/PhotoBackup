@@ -1,0 +1,16 @@
+# Local runtime data
+logs/
+__pycache__/
+*.pyc
+_server/
+*.sqlite3
+
+# Xcode / XcodeGen output
+ios/PhotoBackup/PhotoBackup.xcodeproj/
+ios/PhotoBackup/build/
+DerivedData/
+*.xcuserstate
+
+# OS files
+.DS_Store
+Thumbs.db

@@ -1,0 +1,37 @@
+name: PhotoBackup
+options:
+  bundleIdPrefix: com.yg
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+targets:
+  PhotoBackup:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: PhotoBackup
+        excludes:
+          - Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.yg.PhotoBackup
+        PRODUCT_NAME: PhotoBackup
+        INFOPLIST_FILE: PhotoBackup/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        TARGETED_DEVICE_FAMILY: "1"
+        DEVELOPMENT_TEAM: ""
+schemes:
+  PhotoBackup:
+    build:
+      targets:
+        PhotoBackup: all
+    run:
+      config: Debug
+    archive:
+      config: Release
+    management:
+      shared: true
