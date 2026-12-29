@@ -5,9 +5,9 @@ struct ContentView: View {
     @State private var showDeleteAlert = false
 
     var body: some View {
-        NavigationStack {
+        NavigationView {
             Form {
-                Section("服务器") {
+                Section(header: Text("服务器")) {
                     TextField("http://192.168.1.10:8787", text: $engine.serverURL)
                         .textInputAutocapitalization(.never)
                         .keyboardType(.URL)
@@ -17,23 +17,32 @@ struct ContentView: View {
                     }
                     Text(engine.statusText)
                         .font(.footnote)
-                        .foregroundStyle(.secondary)
+                        .foregroundColor(.secondary)
                     if !engine.lastError.isEmpty {
                         Text(engine.lastError)
                             .font(.footnote)
-                            .foregroundStyle(.red)
+                            .foregroundColor(.red)
                     }
                 }
 
-                Section("备份") {
-                    LabeledContent("相册") {
+                Section(header: Text("备份")) {
+                    HStack {
+                        Text("相册")
+                        Spacer()
                         Text("\(engine.totalLibraryAssets) 个")
+                            .foregroundColor(.secondary)
                     }
-                    LabeledContent("本次完成") {
+                    HStack {
+                        Text("本次完成")
+                        Spacer()
                         Text("\(engine.completedAssetsThisRun) 个")
+                            .foregroundColor(.secondary)
                     }
-                    LabeledContent("已记录上传文件") {
+                    HStack {
+                        Text("已记录上传文件")
+                        Spacer()
                         Text("\(engine.uploadedFileCount) 个")
+                            .foregroundColor(.secondary)
                     }
                     Stepper(value: $engine.maxAssets, in: 0...5000, step: 50) {
                         Text(engine.maxAssets == 0 ? "本次处理：全部" : "本次最多处理：\(engine.maxAssets) 个资源")
@@ -59,7 +68,7 @@ struct ContentView: View {
                     }
                 }
 
-                Section("释放手机空间") {
+                Section(header: Text("释放手机空间")) {
                     Text("只处理备份记录完整、且 PC 服务端确认文件存在的项目。S3 镜像由 rclone 单独执行，开启删除前请先确认镜像成功。iCloud 照片开启时，删除会同步到 iCloud；清空“最近删除”后空间才会立即释放。")
                         .font(.footnote)
                     Button("扫描可释放项目") {
@@ -77,10 +86,10 @@ struct ContentView: View {
                     }
                 }
 
-                Section("日志") {
+                Section(header: Text("日志")) {
                     ScrollView {
                         Text(engine.logLines.isEmpty ? "暂无日志" : engine.logLines.joined(separator: "\n"))
-                            .font(.caption.monospaced())
+                            .font(.system(.caption, design: .monospaced))
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .frame(minHeight: 80, maxHeight: 220)
@@ -99,5 +108,6 @@ struct ContentView: View {
                 Text("将删除 \(engine.pendingDeletionCount) 个已通过服务器校验的项目。删除后会进入“最近删除”，需要手动清空才能立即释放空间。")
             }
         }
+        .navigationViewStyle(StackNavigationViewStyle())
     }
 }
