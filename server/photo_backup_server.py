@@ -9,11 +9,10 @@ The server stores uploaded files under <archive>/library/YYYY/MM and keeps
 metadata in <archive>/_server/photo_backup.sqlite3. It never deletes local
 archive files.
 
-The default mode stores everything locally under <archive>/library. S3
-mirroring is opt-in: pass --s3-config <path> to copy every file to an
-S3-compatible bucket (tested with MinIO) and make /api/v1/verify require the
-object in both stores. The S3 credentials must belong to a bucket scoped MinIO
-user. Install boto3 when S3 mirroring is enabled:
+If <archive>/_server/minio.json exists, every file is also copied to an
+S3-compatible bucket (tested with MinIO) and /api/v1/verify requires the
+object to exist in both stores. The S3 credentials must belong to a bucket
+scoped MinIO user. Install boto3 when S3 mirroring is enabled:
 
     pip install -r requirements.txt
 
@@ -329,18 +328,27 @@ class ServerConfig:
             )
 
     def backfill_s3(self) -> None:
-        """Mirror local archive rows that were created before S3 was enabled."""
+        """Mirror every local archive row that is missing or partial in S3.
+
+        Reconcile all rows on startup instead of trusting a completion marker:
+        objects can disappear from S3 while the local archive stays intact, and
+        local-only uploads can accumulate while MinIO is unavailable.
+        """
         if self.s3 is None:
             return
-        marker = self.state_dir / "s3-backfill.marker"
-        signature = "|".join(
-            (self.s3.endpoint, self.s3.bucket, self.s3.prefix, self.s3.region)
-        )
+
+        prefix = f"{self.s3.prefix}/" if self.s3.prefix else ""
+        remote_sizes: dict[str, int] = {}
         try:
-            if marker.read_text(encoding="utf-8").strip() == signature:
-                return
-        except OSError:
-            pass
+            paginator = self.s3.client.get_paginator("list_objects_v2")
+            for page in paginator.paginate(Bucket=self.s3.bucket, Prefix=prefix):
+                for obj in page.get("Contents", []):
+                    key = str(obj.get("Key", ""))
+                    if not key or key.endswith("/"):
+                        continue
+                    remote_sizes[key] = int(obj.get("Size", 0))
+        except Exception as exc:
+            raise S3SyncError(f"S3 backfill failed while listing {prefix}: {exc}") from exc
 
         with self.write_lock:
             conn = self.connect()
@@ -352,31 +360,34 @@ class ServerConfig:
                 conn.close()
 
         seen: set[str] = set()
-        complete = True
         checked = 0
+        uploaded = 0
+        failed = 0
         for row in rows:
             relative_path = str(row["stored_path"])
             if relative_path in seen:
                 continue
             seen.add(relative_path)
+            size = int(row["size"])
             local = self.safe_archive_path(relative_path)
             if local is None or not local.is_file():
-                complete = False
+                print(f"S3 backfill missing local file: {relative_path}", file=sys.stderr)
+                continue
+            key = self.s3.key_for(relative_path)
+            if remote_sizes.get(key) == size:
                 continue
             checked += 1
             try:
-                self.s3.mirror_file(local, relative_path, int(row["size"]), str(row["sha256"]))
+                self.s3.mirror_file(local, relative_path, size, str(row["sha256"]))
+                uploaded += 1
             except S3SyncError as exc:
-                complete = False
+                failed += 1
                 print(f"S3 backfill failed for {relative_path}: {exc}", file=sys.stderr)
 
-        if complete:
-            try:
-                marker.write_text(signature + "\n", encoding="utf-8")
-            except OSError:
-                pass
-        if checked:
-            print(f"S3 backfill checked {checked} local archive file(s).")
+        print(
+            f"S3 backfill checked {checked} missing object(s), "
+            f"uploaded {uploaded}, failed {failed}."
+        )
 
     def safe_archive_path(self, relative_path: str) -> Path | None:
         """Resolve a DB-stored path and refuse anything outside the archive."""
@@ -839,7 +850,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--s3-config",
-        help="optional MinIO/S3 JSON config; S3 mirroring stays disabled unless supplied",
+        help="MinIO/S3 JSON config (default: <archive>/_server/minio.json)",
     )
     return parser
 
@@ -857,9 +868,13 @@ def main(argv: list[str] | None = None) -> int:
         print("The API token is too short; use at least 16 characters.", file=sys.stderr)
         return 2
 
-    s3_config_path = Path(args.s3_config).expanduser() if args.s3_config else None
+    s3_config_path = (
+        Path(args.s3_config).expanduser()
+        if args.s3_config
+        else archive / "_server" / "minio.json"
+    )
     try:
-        s3 = load_s3_mirror(s3_config_path) if s3_config_path is not None else None
+        s3 = load_s3_mirror(s3_config_path)
         config = ServerConfig(archive, token, s3=s3)
         config.prepare()
     except Exception as exc:
@@ -881,7 +896,7 @@ def main(argv: list[str] | None = None) -> int:
             f"prefix={config.s3.prefix or '(root)'}"
         )
     else:
-        print("S3 mirror: disabled (local-only archive)")
+        print("S3 mirror: disabled")
     if created:
         print(f"New API token: {token}")
     elif args.token:

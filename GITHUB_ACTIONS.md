@@ -7,7 +7,7 @@
 - 产物：未签名的 `PhotoBackup-unsigned.ipa`
 - 触发：推送 `ios/PhotoBackup/**` 或手动 `workflow_dispatch`
 
-这套流程只做编译打包，不需要 Apple Developer 账号或签名证书。构建会从 `PHOTO_SERVER_URL` / `PHOTO_SERVER_TOKEN` 两个 Secrets 注入电脑服务端连接信息（不再注入任何 MinIO 凭证）；如这两个 Secrets 未配置，构建会在“Inject local server connection into build”步骤失败。
+这套流程只做编译打包，不需要 Apple Developer 账号或签名证书。构建前会读取 `PHOTO_SERVER_URL`、`PHOTO_SERVER_TOKEN`、`MINIO_ACCESS_KEY`、`MINIO_SECRET_KEY` 四个 Secrets，写入 `MinioBuildConfig.swift`；缺少任意一个都会在注入步骤失败。
 
 > 当前使用 `macos-15-intel`：实测 `macos-15` 和 `macos-26` 的 ARM64 队列等待时间很长，换成 Intel 镜像后几分钟内就跑完了。如果 Intel 队列也拥堵，可以换成 `macos-26` 或 `macos-latest`。本项目使用 iOS 15.0 部署目标（需兼容 iPhone 13 / iOS 15.0.1），Xcode 16 和 26 都能编译。
 
@@ -89,7 +89,7 @@ GitHub 产出的是**未签名 IPA**，不能直接装到 iPhone；需要用自�
 
 ### 路线 B：付费 Apple Developer Program
 
-用付费账号创建 Development 证书和 Provisioning Profile（或让 Xcode 自动管理），再在 macOS GitHub runner 上用 `xcodebuild archive` 和 `-exportArchive` 导出已签名 IPA。需要把证书 `.p12`、密码、描述文件和 Team ID 放进 GitHub Secrets；当前 workflow 只读取服务端连接 Secrets，没有配置签名证书，所以这条路线需要在后续单独配置。
+用付费账号创建 Development 证书和 Provisioning Profile（或让 Xcode 自动管理），再在 macOS GitHub runner 上用 `xcodebuild archive` 和 `-exportArchive` 导出已签名 IPA。需要把证书 `.p12`、密码、描述文件和 Team ID 放进 GitHub Secrets；当前 workflow 只读取连接配置 Secrets，没有配置签名证书，所以这条路线需要在后续单独配置。
 
 ### 路线 C：借一台 Mac
 

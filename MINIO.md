@@ -1,16 +1,6 @@
-# MinIO S3 双写模式（已停用，保留为恢复手册）
+# MinIO S3 双写模式
 
-> **当前状态（2026-12-29）：MinIO 已停用，备份已切回纯本地。** 服务端默认不再读取 `D:\iPhoneArchive\_server\minio.json`，`/api/v1/health` 返回 `"s3": false`；iPhone 也只走电脑服务端上传，文件落盘到 `D:\iPhoneArchive\library`。
->
-> 恢复 MinIO 时才显式启用：
->
-> ```powershell
-> python .\server\photo_backup_server.py --archive D:\iPhoneArchive --s3-config D:\iPhoneArchive\_server\minio.json
-> ```
->
-> 以下内容为历史双写模式的说明。
-
-服务端 v0.2.0 曾接入你的 MinIO：每个上传先写入本地 `D:\iPhoneArchive\library`，再写入 MinIO；只有两边都确认存在，App 才能把手机端照片标记为已备份并允许删除。
+服务端 v0.2.0 已接入你的 MinIO：每个上传先写入本地 `D:\iPhoneArchive\library`，再写入 MinIO；只有两边都确认存在，App 才能把手机端照片标记为已备份并允许删除。
 
 ## 当前部署
 
@@ -50,29 +40,25 @@ D:\iPhoneArchive\library\2025\07\20250704-123456_<sha256>_IMG_0001.HEIC
 python -m pip install -r .\server\requirements.txt
 ```
 
-然后照常启动（当前纯本地模式）：
+然后照常启动：
 
 ```powershell
 .\server\start-server.ps1
 ```
 
-启动日志会出现：
+服务端会自动读取 `D:\iPhoneArchive\_server\minio.json`。启动日志会出现：
 
 ```text
-S3 mirror: disabled (local-only archive)
+S3 mirror: http://192.168.31.111:9000 bucket=iphone-backup prefix=photos
 ```
 
-`minio.json` 现在不会被自动读取。只有显式传入配置文件才会启用 S3 双写：
+想临时改用别的配置文件：
 
 ```powershell
 python .\server\photo_backup_server.py --archive D:\iPhoneArchive --s3-config D:\iPhoneArchive\_server\minio.json
 ```
 
-启用后启动日志会出现：
-
-```text
-S3 mirror: http://192.168.31.111:9000 bucket=iphone-backup prefix=photos
-```
+没有 `minio.json` 时会退回纯本地模式（`S3 mirror: disabled`）。
 
 ## 工作流程
 
@@ -92,17 +78,15 @@ S3 mirror: http://192.168.31.111:9000 bucket=iphone-backup prefix=photos
 Invoke-RestMethod http://192.168.31.245:8787/api/v1/health
 ```
 
-当前纯本地模式应返回：
+应返回：
 
 ```text
 ok       : True
 version  : 0.2.0
-s3       : False
+s3       : True
 ```
 
-只有显式传 `--s3-config` 启用双写后 `s3` 才为 `True`。
-
-`version` 从 `0.1.0` 升到了 `0.2.0`，App 的“保存并测试连接”会显示新版本；不需要重装 iOS App。
+`version` 从 `0.1.0` 升到了 `0.2.0`。这一轮新增的“备份状态检测”和“本次上传文件”计数需要安装新构建的 iOS App 才能看到。
 
 ## 开机自动启动与双向收敛
 
@@ -118,29 +102,41 @@ C:\Users\sanyu\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\Pho
 .\scripts\install-startup.ps1
 ```
 
-当前纯本地模式下，服务端启动（包括开机自启）只检查本地 `D:\iPhoneArchive\library` 和 SQLite，然后监听 `0.0.0.0:8787`，不会连接 MinIO。
-
-只有显式传 `--s3-config` 启用 S3 双写时，才按下面顺序工作：
+服务端每次启动（包括开机自启）按下面顺序工作：
 
 1. 检查 MinIO bucket 是否可达；不可达则启动失败并把原因写进 `logs\server.err.log`。
 2. **从 MinIO 补齐本地**：分页列出 bucket 的 `photos/` 对象，对比 `D:\iPhoneArchive\library\` 中对应路径：
    - 本地缺失：下载到临时文件，校验大小后原子替换到本地；
    - 本地大小不一致（损坏/半截）：用 MinIO 对象覆盖修复；
    - 本地已有一致文件：跳过，不重复下载。
-3. **把本地旧数据补传 MinIO**：首次启用 S3 时会回填历史本地文件，完成后写入 `_server\s3-backfill.marker`；以后新上传实时双写，marker 存在时跳过全量回填。
+3. **把本地归档补传 MinIO**：每次启动都会对比 SQLite 记录与 MinIO 对象，缺失或大小不一致的文件会重新上传。这样 MinIO 丢对象、或在纯本地期间新增的归档都会自动补齐，不再依赖一次性完成标记。
 4. 开始监听 `0.0.0.0:8787`。
 
 启动日志示例：
 
 ```text
-S3 pull checked 1694 object(s), restored 0, failed 0.
+S3 pull checked 1070 object(s), restored 1070, failed 0.
+S3 backfill checked 1700 missing object(s), uploaded 1700, failed 0.
 Photo backup server v0.2.0
 S3 mirror: http://192.168.31.111:9000 bucket=iphone-backup prefix=photos
 ```
 
-启用 S3 双写时，如果 MinIO 在上传时临时不可用，上传返回 503；App 显示失败并可以重试。已落地的本地文件会保留，重试时复用本地文件再补传 MinIO。如果 MinIO 在 `verify` 时不可用，接口返回 503，App 不会删除手机上的资源。
+## iOS 备份状态检测与计数
 
-> 历史限制（已解决）：早期只有“电脑服务端”上传模式，电脑关机期间新照片到不了 MinIO。后来加入过 iOS MinIO 直传模式；**2026-12-29 起 MinIO 停用，iOS 直传和 App 内 MinIO 图库均已移除**，App 只通过电脑服务端保存到本地。新版首次启动会清除旧直传记录，那些照片会在下一次备份中重新走电脑服务端上传（服务器按 SHA-256 去重），然后才能再次“释放空间”。
+- App 新增“备份状态检测”区块：按钮“检测哪些照片已备份”会逐张枚举照片/视频的全部资源文件。
+  - 有 MinIO 直传记录的文件用 `HEAD` 校验对象是否存在且大小一致；
+  - 其余文件批量调用电脑服务端 `/api/v1/verify`（同时核对 SQLite、本地归档和 MinIO）。
+- 检测结果分为“已备份 / 部分备份 / 未备份 / 未确认”，可进入列表按状态筛选查看每个文件名。
+- 检测完成后会修正 App 本地的“已备份”记录：已验证的补上，确认缺失的移除。随后再次点“开始备份”即可补传缺失文件。
+- 备份界面的计数拆分为：
+  - “本次上传文件”：本次运行中每成功处理一个资源文件就加 1（Live Photo 的照片和视频会算 2 个）；
+  - “本次完成照片/视频”：按相册项目计数；
+  - “已记录上传文件”：本机记录的已上传资源文件总数。
+  这样不会再出现“文件加了 3 个但本次只增加 1 次”的歧义。
+
+如果 MinIO 在上传时临时不可用，上传返回 503；App 显示失败并可以重试。已落地的本地文件会保留，重试时复用本地文件再补传 MinIO。如果 MinIO 在 `verify` 时不可用，接口返回 503，App 不会删除手机上的资源。
+
+> 关键限制：若手机仍使用“电脑服务端”上传模式，电脑关机期间新照片到不了 MinIO；开机后从 MinIO 同步也拉不到这些照片。要覆盖这种情况，iOS App 已加入 **MinIO 直传模式**：Release 构建从 GitHub Actions Secrets 注入 `iphone-upload` 的 Access Key/Secret Key，新资源会直接 PUT 到 MinIO，不再依赖电脑开机；旧的上传记录仍然通过电脑服务端 `/verify` 校验。电脑开机后服务端会把 MinIO 中新增对象拉到本地。
 
 ## 安全说明
 
@@ -152,15 +148,18 @@ S3 mirror: http://192.168.31.111:9000 bucket=iphone-backup prefix=photos
 - `minio.json` 应只允许当前 Windows 用户读取；不要提交到 git 或发给别人。
 - bucket 没有设置公开访问；所有访问都走内网地址 `192.168.31.111`。
 
-## iOS MinIO 直传（已移除）
+## iOS MinIO 直传
 
-- 该模式曾使用专用用户 `iphone-upload` 直传 MinIO，并在 App 内提供 MinIO 图库。
-- 2026-12-29 起，iOS 客户端已恢复为只通过电脑服务端上传；GitHub Actions 只注入 `PHOTO_SERVER_URL` / `PHOTO_SERVER_TOKEN`，不再注入任何 MinIO 凭证。App 内 MinIO 图库已删除。
-- 旧版本留下的 `s3UploadRecords` 会在新版首次启动时清除，对应资源会被视为“未通过电脑服务端备份”，下一次备份自动重新上传到 PC。
+- MinIO 新建了专用用户 `iphone-upload`，策略 `iphone-upload-rw`：只能对 `iphone-backup/photos/*` 执行 Put/Get、列 bucket，不能删除对象。
+- iOS 发布构建通过 GitHub Actions Secrets（`MINIO_ACCESS_KEY` / `MINIO_SECRET_KEY`、`PHOTO_SERVER_URL` / `PHOTO_SERVER_TOKEN`）在构建前把 MinIO 和旧服务端连接信息写入 `MinioBuildConfig.swift`，App 界面没有任何 Key/Token 输入框。App 使用自实现的 AWS SigV4 直接 PUT 到 MinIO，并在 PUT 后 HEAD 校验大小。
+- App 本地保存 `s3UploadRecords`（uploadKey → S3 object key/size）；“释放空间”时对直传记录直接 HEAD MinIO，对旧记录才调用电脑服务端 `/verify`。电脑不在线时，旧记录对应的资源会被跳过。
+- 对象 key 与电脑服务端一致：`photos/YYYY/MM/<日期>_<sha256>_<原文件名>`，因此电脑启动时的 MinIO→本地同步可以直接识别。
+- 直传不写电脑服务端的 SQLite；电脑只负责从 MinIO 拉回本地副本，画廊也不依赖 SQLite。
 
 ## 相关软件
 
-- [GALLERY.md](GALLERY.md)：电脑端 MinIO 照片浏览器，依赖 MinIO，当前停用期间不可用。
+- [GALLERY.md](GALLERY.md)：在电脑上浏览 MinIO 里的照片和视频，支持多选同步到本地、ZIP 下载、HEIC 缩略图和视频转码预览。
+- iOS App 内也已加入 **MinIO 图库**：手机上直接浏览 MinIO 照片和视频（HEIC 图片、视频播放），使用 `iphone-upload` 凭证，不依赖电脑开机。
 
 ## 已验证内容
 

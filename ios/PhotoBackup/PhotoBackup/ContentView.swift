@@ -7,13 +7,28 @@ struct ContentView: View {
     var body: some View {
         NavigationView {
             Form {
-                Section(header: Text("电脑服务端（已内置）")) {
-                    Text(engine.serverURL)
+                Section(header: Text("MinIO 直传（已内置）")) {
+                    Text("Bucket：\(engine.minioBucket) · Prefix：\(engine.minioPrefix)")
                         .font(.footnote)
                         .foregroundColor(.secondary)
-                    Button("测试服务器连接") {
-                        Task { await engine.saveAndTest() }
+                    Button("测试内置 MinIO 连接") {
+                        Task { await engine.saveMinioAndTest() }
                     }
+                    Text(engine.minioStatusText)
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                    Text("MinIO 地址和专用凭证已经编进 App，无需填写。照片会直接上传到 MinIO，不需要电脑开机。")
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                }
+
+                Section(header: Text("图库")) {
+                    NavigationLink(destination: MinIOGalleryView()) {
+                        Text("在手机上浏览 MinIO 照片/视频")
+                    }
+                }
+
+                Section(header: Text("备份")) {
                     Text(engine.statusText)
                         .font(.footnote)
                         .foregroundColor(.secondary)
@@ -22,12 +37,6 @@ struct ContentView: View {
                             .font(.footnote)
                             .foregroundColor(.red)
                     }
-                    Text("照片通过局域网保存到电脑 D:\\iPhoneArchive\\library，不再上传到 MinIO。")
-                        .font(.footnote)
-                        .foregroundColor(.secondary)
-                }
-
-                Section(header: Text("备份")) {
                     HStack {
                         Text("相册")
                         Spacer()
@@ -35,7 +44,13 @@ struct ContentView: View {
                             .foregroundColor(.secondary)
                     }
                     HStack {
-                        Text("本次完成")
+                        Text("本次上传文件")
+                        Spacer()
+                        Text("\(engine.uploadedFilesThisRun) 个")
+                            .foregroundColor(.secondary)
+                    }
+                    HStack {
+                        Text("本次完成照片/视频")
                         Spacer()
                         Text("\(engine.completedAssetsThisRun) 个")
                             .foregroundColor(.secondary)
@@ -70,8 +85,26 @@ struct ContentView: View {
                     }
                 }
 
+                Section(header: Text("备份状态检测")) {
+                    Text("逐张核对每个照片/视频的所有资源文件是否真的已保存到 MinIO 或电脑服务端，并修正本地“已备份”记录。检测出缺失后，再次点“开始备份”即可补传。")
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                    Button("检测哪些照片已备份") {
+                        Task { await engine.checkBackupStatus() }
+                    }
+                    .disabled(engine.isRunning)
+                    Text(engine.backupCheckSummary)
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                    if !engine.backupCheckItems.isEmpty {
+                        NavigationLink(destination: BackupCheckListView()) {
+                            Text("查看检测结果（\(engine.backupCheckItems.count) 项）")
+                        }
+                    }
+                }
+
                 Section(header: Text("释放手机空间")) {
-                    Text("只有电脑服务端确认本地归档文件存在且大小一致的项目才允许删除。iCloud 照片开启时，删除会同步到 iCloud；清空“最近删除”后空间才会立即释放。")
+                    Text("新直传记录用 MinIO HEAD 校验；旧的上传记录需要电脑服务端在线校验。iCloud 照片开启时，删除会同步到 iCloud；清空“最近删除”后空间才会立即释放。")
                         .font(.footnote)
                     Button("扫描可释放项目") {
                         Task { await engine.prepareFreeUpSpace() }
@@ -107,7 +140,7 @@ struct ContentView: View {
                     Task { await engine.deletePendingAssets() }
                 }
             } message: {
-                Text("将删除 \(engine.pendingDeletionCount) 个已通过服务器校验的项目。删除后会进入“最近删除”，需要手动清空才能立即释放空间。")
+                Text("将删除 \(engine.pendingDeletionCount) 个已通过校验的项目。删除后会进入“最近删除”，需要手动清空才能立即释放空间。")
             }
         }
         .navigationViewStyle(StackNavigationViewStyle())

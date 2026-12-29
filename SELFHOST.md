@@ -23,13 +23,12 @@
        Cloudflare R2 / S3
 ```
 
-- PC 服务端：`server/photo_backup_server.py`（Python 3.10+；纯本地模式只用标准库，S3 双写需要 `server/requirements.txt`）
+- PC 服务端：`server/photo_backup_server.py`（Python 3.10+；标准库 + boto3，MinIO 双写模式需要 `server/requirements.txt`）
 - iOS 客户端：`ios/PhotoBackup/`（SwiftUI + PhotoKit，需 macOS/Xcode 编译）
-- **当前模式：纯本地备份**。服务端默认忽略 `minio.json`，文件只写入 `D:\iPhoneArchive\library`；iPhone 只通过电脑服务端上传。
-- S3 镜像（可选，当前停用）：上一轮的 `scripts/configure-rclone-s3.ps1` 和 `scripts/rclone-sync.ps1` 仍保留
-- MinIO 双写（可选，当前停用）：需要显式给服务端传 `--s3-config D:\iPhoneArchive\_server\minio.json`，见 [MINIO.md](MINIO.md)
-- iOS 直传 MinIO、App 内 MinIO 图库：已移除；旧版直传记录会在新版首次启动时清除并重新通过电脑服务端备份
-- Web 画廊 [GALLERY.md](GALLERY.md) 依赖 MinIO，MinIO 停用期间不可用
+- S3 镜像：继续用上一轮的 `scripts/configure-rclone-s3.ps1` 和 `scripts/rclone-sync.ps1`
+- MinIO 双写：服务端 v0.2.0 已直接对接你的 MinIO（本地落盘 + S3 同步 + 删除前双重校验），见 [MINIO.md](MINIO.md)
+- iOS 直传 MinIO：App 可跳过电脑，直接签名 PUT 到 MinIO（构建时注入配置，界面无需填写）；电脑开机后从 MinIO 补齐本地
+- MinIO 画廊：见 [GALLERY.md](GALLERY.md)，可浏览照片/视频、勾选同步到本地或打包 ZIP 下载
 
 这套软件和成品 App 的差异在文末“v0.1 边界与路线图”里写清楚了。先跑通“手机 → PC → 校验 → 删除”，再补后台自动上传和 S3 确认。
 
@@ -130,8 +129,8 @@ open PhotoBackup.xcodeproj
 
 ## 3. 使用流程
 
-1. 启动 PC 服务端，打开打印出的 URL；浏览器访问 `http://localhost:8787/api/v1/health` 应看到 `"s3": false`。
-2. iPhone 连同一个 Wi-Fi，打开新版 App（服务器地址和 token 已内置）→ 点“测试服务器连接”。
+1. 启动 PC 服务端，打开打印出的 URL；把 token 从 `token.txt` 复制出来。
+2. iPhone 连同一个 Wi-Fi，在 App 里填 `http://<PC-IP>:8787` 和 token → “保存并测试连接”。
 3. 点“开始备份”。首次会弹出照片权限；授予“完全访问”后 App 顺序读取每个照片/视频的所有资源，写出临时文件，再上传到 PC。
 4. 观察 App 日志和 `D:\iPhoneArchive\library` 是否持续出现文件。
 5. **先跑 S3 镜像（如果 S3 是必需的）：**
@@ -149,7 +148,7 @@ open PhotoBackup.xcodeproj
 6. 确认 PC 和 S3 都有数据后，在 App 点“扫描可释放项目”。App 会先调用服务端 `/api/v1/verify`，确认每个上传 key 在数据库里有记录、归档文件存在且大小一致；全部通过后才显示“删除 N 个已备份项目”。
 7. 删除后进入 iPhone“照片 → 最近删除 → 清空”，空间才会立即释放。
 
-> 当前删除校验只覆盖 PC 服务端的本地归档。MinIO 已停用，不再作为删除前置条件；以后若要恢复 S3，需要显式传 `--s3-config` 重新启用双写与双重校验。
+> 当前删除校验只覆盖 PC 服务端。S3 是独立镜像；如果要求“S3 确认后才允许删”，把 S3 状态纳入 `/verify`（路线图第 3 项）后再开删除。
 
 ---
 
@@ -171,7 +170,7 @@ Authorization: Bearer <token>
 ### `GET /api/v1/health`
 
 ```json
-{"ok": true, "version": "0.2.0", "s3": false}
+{"ok": true, "version": "0.2.0", "s3": true}
 ```
 
 ### `POST /api/v1/upload`

@@ -40,6 +40,22 @@ $shortcut.Save()
 
 Write-Host "Installed startup shortcut: $shortcutPath"
 
+$galleryLauncher = Join-Path $projectRoot 'gallery\start-gallery-background.ps1'
+if (Test-Path -LiteralPath $galleryLauncher) {
+    $galleryShortcutPath = Join-Path $startupDirectory 'PhotoBackupGallery.lnk'
+    $galleryShortcut = $shell.CreateShortcut($galleryShortcutPath)
+    $galleryShortcut.TargetPath = $powerShell
+    $galleryShortcut.Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$galleryLauncher`""
+    $galleryShortcut.WorkingDirectory = $projectRoot
+    $galleryShortcut.WindowStyle = 7
+    $galleryShortcut.Description = 'Start the MinIO photo gallery at logon'
+    $galleryShortcut.Save()
+    Write-Host "Installed startup shortcut: $galleryShortcutPath"
+}
+
 if (-not $NoStart) {
     & $powerShell -NoProfile -ExecutionPolicy Bypass -File $launcher
+    if (Test-Path -LiteralPath $galleryLauncher) {
+        & $powerShell -NoProfile -ExecutionPolicy Bypass -File $galleryLauncher
+    }
 }
