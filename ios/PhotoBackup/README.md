@@ -53,6 +53,7 @@ open PhotoBackup.xcodeproj
 - “释放手机空间”会对直传记录调用 MinIO HEAD；旧的上传记录需要电脑服务端在线调用 `/verify` 校验，电脑不在线时会跳过那些旧项目。
 - 旧状态保存在 `uploadedKeys`；直传记录保存在 `s3UploadRecords`（uploadKey → S3 key/大小）。
 - 最小 iOS 版本保持 15.0。
+- App 内的 **图库 → 在手机上浏览 MinIO 照片/视频** 会直接 `ListObjectsV2` 读取 MinIO，并用预签名 URL 显示图片（HEIC 直接显示）和播放视频；电脑关机也能看。
 
 ### 电脑服务端（旧记录 / 备用）
 

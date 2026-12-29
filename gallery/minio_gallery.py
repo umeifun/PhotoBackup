@@ -52,7 +52,7 @@ except Exception:
 APP_VERSION = "1.0.0"
 DEFAULT_CONFIG = r"D:\iPhoneArchive\_server\minio.json"
 DEFAULT_LOCAL_DIR = r"D:\iPhoneArchive\library"
-DEFAULT_CACHE_DIR = r"gallery\cache"
+DEFAULT_CACHE_DIR = "cache"
 CHUNK_SIZE = 1024 * 1024
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".heic", ".heif", ".gif", ".webp", ".bmp", ".tif", ".tiff"}
@@ -531,6 +531,10 @@ class GalleryHandler(BaseHTTPRequestHandler):
                 self.handle_video()
             elif path == "/api/raw":
                 self.handle_raw()
+            elif path == "/favicon.ico":
+                self.send_response(204)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
             else:
                 self.send_json(404, {"error": "not found"})
         except (BrokenPipeError, ConnectionResetError):

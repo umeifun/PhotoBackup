@@ -145,6 +145,7 @@ S3 mirror: http://192.168.31.111:9000 bucket=iphone-backup prefix=photos
 ## 相关软件
 
 - [GALLERY.md](GALLERY.md)：在电脑上浏览 MinIO 里的照片和视频，支持多选同步到本地、ZIP 下载、HEIC 缩略图和视频转码预览。
+- iOS App 内也已加入 **MinIO 图库**：手机上直接浏览 MinIO 照片和视频（HEIC 图片、视频播放），使用 `iphone-upload` 凭证，不依赖电脑开机。
 
 ## 已验证内容
 
