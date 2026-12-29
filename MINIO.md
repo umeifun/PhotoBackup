@@ -111,6 +111,7 @@ C:\Users\sanyu\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\Pho
    - 本地已有一致文件：跳过，不重复下载。
 3. **把本地归档补传 MinIO**：每次启动都会对比 SQLite 记录与 MinIO 对象，缺失或大小不一致的文件会重新上传。这样 MinIO 丢对象、或在纯本地期间新增的归档都会自动补齐，不再依赖一次性完成标记。
 4. 开始监听 `0.0.0.0:8787`。
+5. 服务端运行期间每 300 秒再把 MinIO 中新增对象拉回本地一次（`--sync-interval 秒数` 可调整，`0` 关闭）。手机直传后的照片无需重启服务端，最多等一个同步周期就会出现在 `D:\iPhoneArchive\library`。
 
 启动日志示例：
 
@@ -119,6 +120,7 @@ S3 pull checked 1070 object(s), restored 1070, failed 0.
 S3 backfill checked 1700 missing object(s), uploaded 1700, failed 0.
 Photo backup server v0.2.0
 S3 mirror: http://192.168.31.111:9000 bucket=iphone-backup prefix=photos
+S3 periodic pull: every 300s
 ```
 
 ## iOS 备份状态检测与计数

@@ -137,6 +137,14 @@ class PhotoBackupServerTests(unittest.TestCase):
         status, _ = self.request("POST", "/api/v1/upload", b"data", headers)
         self.assertEqual(status, 400)
 
+    def test_default_sync_interval(self) -> None:
+        args = backup_server.build_parser().parse_args([])
+        self.assertEqual(args.sync_interval, 300)
+        self.assertEqual(
+            backup_server.build_parser().parse_args(["--sync-interval", "0"]).sync_interval,
+            0,
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

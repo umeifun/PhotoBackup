@@ -273,7 +273,7 @@ class ServerConfig:
         conn.row_factory = sqlite3.Row
         return conn
 
-    def pull_from_s3(self) -> None:
+    def pull_from_s3(self, quiet_if_unchanged: bool = False) -> None:
         """Restore objects that exist in MinIO but are missing or different locally."""
         if self.s3 is None:
             return
@@ -322,7 +322,7 @@ class ServerConfig:
         except Exception as exc:
             raise S3SyncError(f"S3 pull failed while listing {prefix}: {exc}") from exc
 
-        if checked:
+        if checked and (downloaded or failed or not quiet_if_unchanged):
             print(
                 f"S3 pull checked {checked} object(s), restored {downloaded}, failed {failed}."
             )
@@ -817,6 +817,15 @@ class PhotoBackupHandler(BaseHTTPRequestHandler):
         self.send_json(200, {"missing": missing})
 
 
+def s3_pull_loop(config: ServerConfig, interval: float, stop_event: threading.Event) -> None:
+    """Keep pulling MinIO direct uploads into the local archive while running."""
+    while not stop_event.wait(interval):
+        try:
+            config.pull_from_s3(quiet_if_unchanged=True)
+        except Exception as exc:
+            print(f"Periodic S3 pull failed: {exc}", file=sys.stderr)
+
+
 def load_token(token_file: Path, explicit: str | None) -> tuple[str, bool]:
     if explicit and explicit.strip():
         return explicit.strip(), False
@@ -851,6 +860,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--s3-config",
         help="MinIO/S3 JSON config (default: <archive>/_server/minio.json)",
+    )
+    parser.add_argument(
+        "--sync-interval",
+        type=int,
+        default=300,
+        help="seconds between MinIO-to-local pulls; 0 disables (default: 300)",
     )
     return parser
 
@@ -914,12 +929,23 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print(f"Server URL: http://{args.host}:{args.port}")
 
+    sync_stop = threading.Event()
+    if config.s3 is not None and args.sync_interval > 0:
+        print(f"S3 periodic pull: every {args.sync_interval}s")
+        threading.Thread(
+            target=s3_pull_loop,
+            args=(config, float(args.sync_interval), sync_stop),
+            name="s3-pull",
+            daemon=True,
+        ).start()
+
     print("Press Ctrl+C to stop.")
     try:
         server.serve_forever(poll_interval=0.5)
     except KeyboardInterrupt:
         print("\nStopping server...")
     finally:
+        sync_stop.set()
         server.server_close()
     return 0
 
