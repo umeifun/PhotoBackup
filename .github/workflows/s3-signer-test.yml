@@ -38,8 +38,9 @@ jobs:
 
       - name: Create test bucket
         run: |
-          python3 -m pip install --quiet --user boto3
-          python3 - <<'PY'
+          python3 -m venv /tmp/sigvenv
+          /tmp/sigvenv/bin/python -m pip install --quiet boto3
+          /tmp/sigvenv/bin/python - <<'PY'
           import boto3, time
           from botocore.config import Config
           client = boto3.client(
